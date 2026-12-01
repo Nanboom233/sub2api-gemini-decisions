@@ -1,0 +1,1357 @@
+diff --git a/backend/internal/handler/endpoint.go b/backend/internal/handler/endpoint.go
+index 11ddc06..a7fc166 100644
+--- a/backend/internal/handler/endpoint.go
++++ b/backend/internal/handler/endpoint.go
+@@ -33,6 +33,10 @@ const (
+ 	EndpointSeedanceTasks        = "/api/v3/contents/generations/tasks"
+ 	EndpointGeminiModels         = "/v1beta/models"
+ 	EndpointGeminiCachedContents = "/v1beta/cachedContents"
++
++	// EndpointGeminiV1BetaDecisions identifies native Decisions requests and
++	// System One requests that Gemini Decisions serves.
++	EndpointGeminiV1BetaDecisions = "/v1beta/decisions"
+ )
+ 
+ const EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
+@@ -234,6 +238,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
+ 		return EndpointSystemOne
+ 
+ 	case service.PlatformGemini:
++		if inbound == EndpointGeminiV1BetaDecisions || inbound == EndpointSystemOne {
++			return EndpointGeminiV1BetaDecisions
++		}
+ 		if inbound == EndpointGeminiCachedContents {
+ 			return EndpointGeminiCachedContents
+ 		}
+diff --git a/backend/internal/handler/gemini_decisions_handler.go b/backend/internal/handler/gemini_decisions_handler.go
+new file mode 100644
+index 0000000..c5fdb54
+--- /dev/null
++++ b/backend/internal/handler/gemini_decisions_handler.go
+@@ -0,0 +1,408 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/geminidecisions"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
++	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// decisionsRequest carries one admitted request through the shared Decisions core.
++// clientBody keeps the client bytes for the audit and the usage payload hash.
++// wireBody is the Decisions JSON that goes upstream. clientModel is the bare
++// public model. baseModel is the concrete model before channel and account
++// mapping. wireModel is the model spelled in wireBody.
++type decisionsRequest struct {
++	clientBody  []byte
++	wireBody    []byte
++	clientModel string
++	baseModel   string
++	wireModel   string
++	// systemOne selects the System One error envelope and response projection.
++	systemOne     bool
++	questionTypes map[string]string
++}
++
++// GeminiV1BetaDecisions proxies the native, stateless Decisions protocol.
++func (h *GatewayHandler) GeminiV1BetaDecisions(c *gin.Context) {
++	requestStart := time.Now()
++	apiKey, ok := middleware.GetAPIKeyFromContext(c)
++	if !ok || apiKey == nil || apiKey.Group == nil {
++		googleError(c, http.StatusUnauthorized, "Invalid API key")
++		return
++	}
++	subject, ok := middleware.GetAuthSubjectFromContext(c)
++	if !ok {
++		googleError(c, http.StatusInternalServerError, "User context not found")
++		return
++	}
++	reqLog := requestLogger(c, "handler.gateway.gemini_decisions",
++		zap.Int64("user_id", subject.UserID),
++		zap.Int64("api_key_id", apiKey.ID),
++	)
++	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
++	if err != nil {
++		if handleRequestBodyReadError(c, reqLog, err) {
++			return
++		}
++		status, message := requestBodyReadFailure(reqLog, c.Request, err)
++		googleError(c, status, message)
++		return
++	}
++	bodyModel, err := geminidecisions.ExtractModel(body)
++	model := strings.TrimPrefix(strings.TrimSpace(bodyModel), "models/")
++	if err != nil || model == "" {
++		googleError(c, http.StatusBadRequest, "A valid JSON object with a non-empty model is required")
++		return
++	}
++	ensureCompositeTargetPlatform(c, apiKey, model)
++	if apiKey.Group.Platform != service.PlatformGemini &&
++		(apiKey.Group.Platform != service.PlatformComposite || !compositeTargetPlatformAllowed(c, apiKey, model, service.PlatformGemini)) {
++		googleError(c, http.StatusBadRequest, "Decisions requires a Gemini group or a Composite route to Gemini")
++		return
++	}
++	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, "gemini_decisions", model, body); decision != nil && !decision.AllowNextStage {
++		googleSecurityAuditError(c, decision)
++		return
++	}
++	setOpsRequestContext(c, model, false)
++	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
++	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
++	baseModel := model
++	if resolved, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context()); ok && strings.TrimSpace(resolved) != "" {
++		baseModel = strings.TrimPrefix(strings.TrimSpace(resolved), "models/")
++	}
++	h.serveDecisions(c, apiKey, subject, decisionsRequest{
++		clientBody: body, wireBody: body, clientModel: model, baseModel: baseModel, wireModel: bodyModel,
++	})
++}
++
++// SystemOneDecisions serves the System One protocol through Gemini Decisions for
++// groups whose effective platform is Gemini.
++func (h *GatewayHandler) SystemOneDecisions(c *gin.Context) {
++	requestStart := time.Now()
++	apiKey, ok := middleware.GetAPIKeyFromContext(c)
++	if !ok || apiKey == nil || apiKey.Group == nil {
++		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
++		return
++	}
++	subject, ok := middleware.GetAuthSubjectFromContext(c)
++	if !ok {
++		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
++		return
++	}
++	reqLog := requestLogger(c, "handler.gateway.systemone_decisions",
++		zap.Int64("user_id", subject.UserID),
++		zap.Int64("api_key_id", apiKey.ID),
++	)
++	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
++	if err != nil {
++		if handleRequestBodyReadError(c, reqLog, err) {
++			return
++		}
++		status, message := requestBodyReadFailure(reqLog, c.Request, err)
++		h.errorResponse(c, status, "invalid_request_error", message)
++		return
++	}
++	if effectiveAPIKeyPlatform(c, apiKey) != service.PlatformGemini {
++		h.errorResponse(c, http.StatusNotFound, "not_found_error", "System One is only available for TypeSafe and compatible Composite groups")
++		return
++	}
++	resolvedModel, _ := service.ResolvedUpstreamModelFromContext(c.Request.Context())
++	clientModel, baseModel, wireBody, questionTypes, err := geminidecisions.TranslateSystemOneRequest(body, resolvedModel)
++	if err != nil {
++		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
++		return
++	}
++	auditModel := clientRequestedModel(c, clientModel)
++	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolTypeSafeSystemOne, auditModel, body); decision != nil && !decision.AllowNextStage {
++		h.anthropicSecurityAuditError(c, decision)
++		return
++	}
++	setOpsRequestContext(c, auditModel, false)
++	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
++	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
++	h.serveDecisions(c, apiKey, subject, decisionsRequest{
++		clientBody: body, wireBody: wireBody, clientModel: clientModel, baseModel: baseModel, wireModel: baseModel,
++		systemOne: true, questionTypes: questionTypes,
++	})
++}
++
++// serveDecisions schedules one Decisions account, forwards the request, and
++// records usage. Both entry protocols share it. systemOne selects the native
++// System One error envelope and the response projection. Billing and the
++// inflight estimate use the effective model. Account selection uses the public
++// ownership key of an account-owned Composite route.
++func (h *GatewayHandler) serveDecisions(c *gin.Context, apiKey *service.APIKey, subject middleware.AuthSubject, req decisionsRequest) {
++	pricingCtx, pricingAt := service.WithGatewayTokenRequestPricing(c.Request.Context())
++	c.Request = c.Request.WithContext(pricingCtx)
++	effectiveModel := req.baseModel
++	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, effectiveModel)
++	if channelMapping.Mapped {
++		channelMapping.MappedModel = strings.TrimPrefix(strings.TrimSpace(channelMapping.MappedModel), "models/")
++		effectiveModel = channelMapping.MappedModel
++	}
++	selectionModel := effectiveModel
++	requestedBillingModel := req.clientModel
++	if req.systemOne {
++		if publicModel := service.GeminiDecisionsOwnershipModel(c.Request.Context()); publicModel != "" {
++			selectionModel = publicModel
++		}
++		// Channel pricing restrictions and forwarding read the bridge models. The
++		// selection key above stays raw, and the billed models use the bare name.
++		requestedBillingModel = strings.TrimPrefix(clientRequestedModel(c, req.clientModel), "models/")
++		c.Request = c.Request.WithContext(service.WithDecisionsBridgeRestriction(c.Request.Context(),
++			requestedBillingModel, effectiveModel, channelMapping))
++	}
++	subscription, _ := middleware.GetSubscriptionFromContext(c)
++
++	streamStarted := false
++	userRelease, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, false, &streamStarted)
++	if err != nil {
++		if req.systemOne {
++			h.handleConcurrencyError(c, err, "user", false)
++		} else {
++			googleConcurrencyError(c, err, "user")
++		}
++		return
++	}
++	// 在请求结束或 Context 取消时确保释放槽位，避免客户端断开造成泄漏。
++	userRelease = wrapReleaseOnDone(c.Request.Context(), userRelease)
++	if userRelease != nil {
++		defer userRelease()
++	}
++	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
++		status, code, message, retryAfter := billingErrorDetails(err)
++		if retryAfter > 0 {
++			c.Header("Retry-After", strconv.Itoa(retryAfter))
++		}
++		h.decisionsError(c, req, status, code, code, message)
++		return
++	}
++	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
++	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(req.baseModel, req.wireBody))
++	if err != nil {
++		status, code, message, retryAfter := billingErrorDetails(err)
++		if retryAfter > 0 {
++			c.Header("Retry-After", strconv.Itoa(retryAfter))
++		}
++		h.decisionsError(c, req, status, code, code, message)
++		return
++	}
++	defer inflightRelease()
++
++	excluded, err := h.gatewayService.GeminiDecisionsExclusions(c.Request.Context(), apiKey.GroupID)
++	if err != nil {
++		h.decisionsError(c, req, http.StatusServiceUnavailable, "", "api_error", "Unable to select Decisions accounts")
++		return
++	}
++	fs := NewFailoverState(h.maxAccountSwitches, false)
++	for {
++		if failoverClientGone(c) {
++			return
++		}
++		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, "", selectionModel, mergeAccountIDSets(excluded, fs.FailedAccountIDs), "", subject.UserID)
++		if err == nil && (selection == nil || selection.Account == nil) {
++			err = service.ErrNoAvailableAccounts
++		}
++		if err != nil {
++			if failoverClientGone(c) {
++				return
++			}
++			if len(fs.FailedAccountIDs) == 0 {
++				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, effectiveModel, req.clientModel, service.PlatformGemini)
++				cls = classifySelectionFailureError(err, cls)
++				if !cls.ModelNotFound {
++					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
++				}
++				h.decisionsError(c, req, cls.Status, cls.ErrType, cls.ErrType, cls.Message)
++				return
++			}
++			h.decisionsExhausted(c, req, fs.LastFailoverErr)
++			return
++		}
++		account := selection.Account
++		accountRelease := selection.ReleaseFunc
++		if !selection.Acquired {
++			if selection.WaitPlan == nil {
++				markOpsRoutingCapacityLimited(c)
++				h.decisionsError(c, req, http.StatusServiceUnavailable, "", "api_error", "No available Decisions accounts")
++				return
++			}
++			accountRelease, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(c, account.ID, selection.WaitPlan.MaxConcurrency, selection.WaitPlan.Timeout, false, &streamStarted)
++			if err != nil {
++				if req.systemOne {
++					h.handleConcurrencyError(c, err, "account", false)
++				} else {
++					googleConcurrencyError(c, err, "account")
++				}
++				return
++			}
++		}
++		// 准入终检：与其他网关入口一致，利润控制否决的账号不得承接本次请求。
++		admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
++		latest, vetoed, _ := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
++		if vetoed {
++			if accountRelease != nil {
++				accountRelease()
++			}
++			if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
++				markOpsRoutingCapacityLimited(c)
++				h.decisionsError(c, req, http.StatusServiceUnavailable, "", "api_error", profitVetoExhaustedMessage)
++				return
++			}
++			continue
++		}
++		account = latest
++		accountRelease = wrapReleaseOnDone(c.Request.Context(), accountRelease)
++		if !service.IsGeminiDecisionsAccount(account) {
++			if accountRelease != nil {
++				accountRelease()
++			}
++			excluded[selection.Account.ID] = struct{}{}
++			continue
++		}
++		setOpsSelectedAccount(c, account.ID, account.Platform)
++
++		forwardStart := time.Now()
++		result, forwardErr := h.geminiCompatService.ForwardDecisions(c.Request.Context(), c, account, effectiveModel, req.wireModel, req.wireBody)
++		if accountRelease != nil {
++			accountRelease()
++		}
++		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(forwardStart).Milliseconds())
++
++		if forwardErr != nil {
++			var failoverErr *service.UpstreamFailoverError
++			if errors.As(forwardErr, &failoverErr) {
++				switch fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, 0, failoverErr) {
++				case FailoverContinue:
++					continue
++				case FailoverCanceled:
++					failoverClientGone(c)
++					return
++				default:
++					h.decisionsExhausted(c, req, fs.LastFailoverErr)
++					return
++				}
++			}
++			if failoverClientGone(c) {
++				return
++			}
++			var upstreamErr *service.GeminiDecisionsUpstreamError
++			if errors.As(forwardErr, &upstreamErr) {
++				if req.systemOne {
++					status := upstreamErr.StatusCode
++					if !service.IsSystemOneRequestErrorStatus(status) {
++						status = http.StatusBadGateway
++					}
++					h.errorResponse(c, status, "upstream_error", "Decisions upstream rejected the request")
++					return
++				}
++				c.Data(upstreamErr.StatusCode, "application/json", upstreamErr.Body)
++				return
++			}
++			h.decisionsError(c, req, http.StatusBadGateway, "", "upstream_error", "Decisions upstream request failed")
++			return
++		}
++
++		// Copy billing metadata only. The task must not retain the response body.
++		forwardResult := result.ForwardResult
++		userAgent := c.GetHeader("User-Agent")
++		clientIP := ip.GetClientIP(c)
++		inboundEndpoint := GetInboundEndpoint(c)
++		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
++		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
++		sessionID := service.ExtractClientSessionID(c)
++		requestPayloadHash := service.HashUsageRequestPayload(req.clientBody)
++		channelUsageFields := clientRequestedUsageFields(c, channelMapping, requestedBillingModel, result.UpstreamModel)
++		channelUsageFields.OriginalModel = strings.TrimPrefix(channelUsageFields.OriginalModel, "models/")
++		channelUsageFields.ChannelMappedModel = strings.TrimPrefix(channelUsageFields.ChannelMappedModel, "models/")
++		// Usage is mandatory for every accepted response. Submit it before the
++		// System One projection can fail.
++		h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
++			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
++				Result:             &forwardResult,
++				APIKey:             apiKey,
++				User:               apiKey.User,
++				Account:            account,
++				Subscription:       subscription,
++				PricingAt:          pricingAt,
++				InboundEndpoint:    inboundEndpoint,
++				UpstreamEndpoint:   upstreamEndpoint,
++				UserAgent:          userAgent,
++				IPAddress:          clientIP,
++				SessionID:          sessionID,
++				RequestPayloadHash: requestPayloadHash,
++				APIKeyService:      h.apiKeyService,
++				QuotaPlatform:      quotaPlatform,
++				ChannelUsageFields: channelUsageFields,
++			}); err != nil {
++				logger.L().With(
++					zap.String("component", "handler.gateway.gemini_decisions"),
++					zap.Int64("api_key_id", apiKey.ID),
++					zap.Int64("account_id", account.ID),
++				).Error("decisions.record_usage_failed", zap.Error(err))
++			}
++		})
++		if req.systemOne {
++			h.writeSystemOneDecisions(c, req, account, result)
++			return
++		}
++		c.Data(result.StatusCode, "application/json", result.Body)
++		return
++	}
++}
++
++// decisionsError writes a gateway error in the envelope of the entry protocol.
++// The Google branch keeps the explicit error type of the native route.
++func (h *GatewayHandler) decisionsError(c *gin.Context, req decisionsRequest, status int, googleType, systemOneType, message string) {
++	if req.systemOne {
++		h.errorResponse(c, status, systemOneType, message)
++		return
++	}
++	googleErrorWithType(c, status, googleType, "", message)
++}
++
++// decisionsExhausted writes the last failover error after the switch budget is used.
++func (h *GatewayHandler) decisionsExhausted(c *gin.Context, req decisionsRequest, failoverErr *service.UpstreamFailoverError) {
++	if !req.systemOne {
++		h.handleGeminiFailoverExhausted(c, failoverErr)
++		return
++	}
++	if failoverErr != nil {
++		h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, false)
++		return
++	}
++	h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, false)
++}
++
++// writeSystemOneDecisions projects an accepted Decisions response into System One.
++func (h *GatewayHandler) writeSystemOneDecisions(c *gin.Context, req decisionsRequest, account *service.Account, result *service.GeminiDecisionsForwardResult) {
++	responseModel := result.UpstreamModel
++	if responseModel == "" {
++		responseModel = result.Model
++	}
++	translated, err := geminidecisions.TranslateDecisionsResponse(result.Body, req.questionTypes, responseModel,
++		result.Usage.InputTokens+result.Usage.CacheReadInputTokens, result.Usage.OutputTokens)
++	if errors.Is(err, geminidecisions.ErrDecisionsPromptBlocked) {
++		service.MarkOpsRequestScopedError(c, "invalid_request_error")
++		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Decisions request was blocked by safety policy")
++		return
++	}
++	if err != nil {
++		service.RecordDecisionsResponseError(c, account, result.StatusCode, result.RequestID, "Cannot translate Decisions response")
++		h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Decisions response could not be represented in System One format")
++		return
++	}
++	c.Data(result.StatusCode, "application/json", translated)
++}
+diff --git a/backend/internal/pkg/geminidecisions/decisions.go b/backend/internal/pkg/geminidecisions/decisions.go
+new file mode 100644
+index 0000000..54853db
+--- /dev/null
++++ b/backend/internal/pkg/geminidecisions/decisions.go
+@@ -0,0 +1,452 @@
++// Package geminidecisions reads gateway metadata from native Decisions payloads
++// and translates the System One bridge protocol.
++package geminidecisions
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"maps"
++	"slices"
++	"strconv"
++	"strings"
++)
++
++// ExtractModel validates the gateway boundary without duplicating the upstream schema.
++func ExtractModel(body []byte) (string, error) {
++	var root map[string]json.RawMessage
++	if err := json.Unmarshal(body, &root); err != nil || root == nil {
++		return "", errors.New("request body must be a JSON object")
++	}
++	var model string
++	if err := json.Unmarshal(root["model"], &model); err != nil || strings.TrimSpace(model) == "" {
++		return "", errors.New("model must be a non-empty string")
++	}
++	return model, nil
++}
++
++// RewriteModel retains opaque fields and exact JSON numbers.
++func RewriteModel(body []byte, model string) ([]byte, error) {
++	var root map[string]json.RawMessage
++	if err := json.Unmarshal(body, &root); err != nil {
++		return nil, err
++	}
++	if root == nil {
++		return nil, errors.New("request body must be a JSON object")
++	}
++	value, _ := json.Marshal(model)
++	root["model"] = value
++	return json.Marshal(root)
++}
++
++// ParseUsage projects native snake-case usage into gateway token counts.
++func ParseUsage(body []byte) (input, cache, output int, err error) {
++	var response *struct {
++		Usage struct {
++			Input   int `json:"total_input_tokens"`
++			Cache   int `json:"total_cached_tokens"`
++			Output  int `json:"total_output_tokens"`
++			Thought int `json:"total_thought_tokens"`
++		} `json:"usage"`
++	}
++	if err = json.Unmarshal(body, &response); err != nil {
++		return 0, 0, 0, err
++	}
++	if response == nil {
++		return 0, 0, 0, errors.New("Decisions response must be a JSON object")
++	}
++	return max(response.Usage.Input-response.Usage.Cache, 0), response.Usage.Cache,
++		response.Usage.Output + response.Usage.Thought, nil
++}
++
++// ExtractText selects decoded text fields and excludes media fields.
++func ExtractText(root map[string]any) []string {
++	var parts []string
++	var content func(any)
++	content = func(value any) {
++		switch value := value.(type) {
++		case string:
++			if strings.TrimSpace(value) != "" {
++				parts = append(parts, value)
++			}
++		case []any:
++			for _, item := range value {
++				content(item)
++			}
++		case map[string]any:
++			if value["type"] == "text" {
++				if text, ok := value["text"].(string); ok {
++					content(text)
++				}
++			}
++		}
++	}
++	content(root["input"])
++	questions, _ := root["questions"].(map[string]any)
++	for _, key := range slices.Sorted(maps.Keys(questions)) {
++		question, _ := questions[key].(map[string]any)
++		content(question["instructions"])
++		switch criteria := question["criteria"].(type) {
++		case map[string]any:
++			for _, label := range slices.Sorted(maps.Keys(criteria)) {
++				content(criteria[label])
++			}
++		default:
++			content(criteria)
++		}
++	}
++	return parts
++}
++
++// ErrDecisionsPromptBlocked reports an upstream safety block that returned no answers.
++var ErrDecisionsPromptBlocked = errors.New("Decisions blocked the prompt")
++
++// GeminiDecisionsModel is the Gemini model that serves Decisions.
++const GeminiDecisionsModel = "gemini-decision-1"
++
++// systemOneJevLatestModel is the TypeSafe model name that the bridge canonicalizes.
++const systemOneJevLatestModel = "jev-latest"
++
++var (
++	systemOneRequestFields  = []string{"model", "state", "questions", "stream"}
++	systemOneQuestionFields = []string{"type", "instructions", "criteria"}
++)
++
++// systemOneWireQuestion is one translated question. Instructions and criteria stay
++// raw JSON, so strings and numbers stay verbatim.
++type systemOneWireQuestion struct {
++	Type         string          `json:"type"`
++	Instructions json.RawMessage `json:"instructions"`
++	Criteria     json.RawMessage `json:"criteria,omitempty"`
++}
++
++// TranslateSystemOneRequest admits one System One request for Gemini Decisions and
++// returns the Decisions wire body. clientModel is the bare public model that the
++// client asked for. baseModel is the concrete model before channel and account
++// mapping. It is resolvedModel when a Composite route supplies one, else
++// GeminiDecisionsModel. questionTypes maps every requested question ID to its type.
++// The function checks only what the translation must represent. Google owns the
++// question, choice, and score counts, the question ID syntax, and value ranges.
++func TranslateSystemOneRequest(body []byte, resolvedModel string) (clientModel, baseModel string, wireBody []byte, questionTypes map[string]string, err error) {
++	var root map[string]json.RawMessage
++	if err := json.Unmarshal(body, &root); err != nil || root == nil {
++		return "", "", nil, nil, errors.New("request body must be a JSON object")
++	}
++	for field := range root {
++		if !slices.Contains(systemOneRequestFields, field) {
++			return "", "", nil, nil, fmt.Errorf("unknown System One field %q", field)
++		}
++	}
++	resolvedModel = strings.TrimPrefix(strings.TrimSpace(resolvedModel), "models/")
++	clientModel, baseModel, err = systemOneBaseModel(root["model"], resolvedModel)
++	if err != nil {
++		return "", "", nil, nil, err
++	}
++	if err := checkSystemOneStream(root["stream"]); err != nil {
++		return "", "", nil, nil, err
++	}
++	input, err := systemOneInput(root["state"])
++	if err != nil {
++		return "", "", nil, nil, err
++	}
++	questions, questionTypes, err := translateSystemOneQuestions(root["questions"])
++	if err != nil {
++		return "", "", nil, nil, err
++	}
++	wireBody, err = json.Marshal(struct {
++		Model     string                           `json:"model"`
++		Input     string                           `json:"input"`
++		Questions map[string]systemOneWireQuestion `json:"questions"`
++	}{baseModel, input, questions})
++	if err != nil {
++		return "", "", nil, nil, err
++	}
++	return clientModel, baseModel, wireBody, questionTypes, nil
++}
++
++// systemOneBaseModel admits the model and returns the bare public model with the
++// concrete base model. Padded and blank models are not admitted.
++func systemOneBaseModel(raw json.RawMessage, resolvedModel string) (clientModel, baseModel string, err error) {
++	var bodyModel string
++	if len(raw) == 0 || json.Unmarshal(raw, &bodyModel) != nil || strings.TrimSpace(bodyModel) == "" {
++		return "", "", errors.New("model must be a non-empty string")
++	}
++	clientModel = strings.TrimPrefix(bodyModel, "models/")
++	known := bodyModel == systemOneJevLatestModel || bodyModel == GeminiDecisionsModel ||
++		bodyModel == "models/"+GeminiDecisionsModel
++	if !known && (resolvedModel == "" || clientModel != resolvedModel) {
++		return "", "", systemOneModelError(resolvedModel)
++	}
++	baseModel = GeminiDecisionsModel
++	if resolvedModel != "" && resolvedModel != systemOneJevLatestModel {
++		baseModel = resolvedModel
++	}
++	return clientModel, baseModel, nil
++}
++
++// systemOneModelError names the accepted models and a distinct Composite target.
++func systemOneModelError(resolvedModel string) error {
++	if resolvedModel != "" && resolvedModel != systemOneJevLatestModel && resolvedModel != GeminiDecisionsModel {
++		return fmt.Errorf("model must be %s, %s, or %s", systemOneJevLatestModel, GeminiDecisionsModel, resolvedModel)
++	}
++	return fmt.Errorf("model must be %s or %s", systemOneJevLatestModel, GeminiDecisionsModel)
++}
++
++// checkSystemOneStream drops an absent, null, or false stream flag.
++func checkSystemOneStream(raw json.RawMessage) error {
++	if len(raw) == 0 {
++		return nil
++	}
++	var stream bool
++	if json.Unmarshal(raw, &stream) != nil {
++		return errors.New("stream must be a boolean")
++	}
++	if stream {
++		return errors.New("typesafe system one does not support streaming")
++	}
++	return nil
++}
++
++// systemOneInput projects state into the Decisions input string. Object and array
++// states are compacted, which keeps exact JSON numbers and drops whitespace.
++func systemOneInput(raw json.RawMessage) (string, error) {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
++		return "", errors.New("state is required")
++	}
++	switch trimmed[0] {
++	case '"':
++		var state string
++		if json.Unmarshal(trimmed, &state) != nil {
++			return "", errors.New("state must be a string, object, or array")
++		}
++		return state, nil
++	case '{', '[':
++		var compact bytes.Buffer
++		if json.Compact(&compact, trimmed) != nil {
++			return "", errors.New("state must be a string, object, or array")
++		}
++		return compact.String(), nil
++	}
++	return "", errors.New("state must be a string, object, or array")
++}
++
++// translateSystemOneQuestions translates each question and collects its type.
++func translateSystemOneQuestions(raw json.RawMessage) (map[string]systemOneWireQuestion, map[string]string, error) {
++	var questions map[string]json.RawMessage
++	if json.Unmarshal(raw, &questions) != nil || len(questions) == 0 {
++		return nil, nil, errors.New("questions must be a non-empty object")
++	}
++	wire := make(map[string]systemOneWireQuestion, len(questions))
++	questionTypes := make(map[string]string, len(questions))
++	for _, id := range slices.Sorted(maps.Keys(questions)) {
++		question, err := translateSystemOneQuestion(questions[id])
++		if err != nil {
++			return nil, nil, fmt.Errorf("question %q: %w", id, err)
++		}
++		wire[id] = question
++		questionTypes[id] = question.Type
++	}
++	return wire, questionTypes, nil
++}
++
++// translateSystemOneQuestion admits one question and keeps instructions verbatim.
++func translateSystemOneQuestion(raw json.RawMessage) (systemOneWireQuestion, error) {
++	var question map[string]json.RawMessage
++	if json.Unmarshal(raw, &question) != nil || question == nil {
++		return systemOneWireQuestion{}, errors.New("must be an object")
++	}
++	for field := range question {
++		if !slices.Contains(systemOneQuestionFields, field) {
++			return systemOneWireQuestion{}, fmt.Errorf("has unknown field %q", field)
++		}
++	}
++	typeRaw := bytes.TrimSpace(question["type"])
++	var typ string
++	if len(typeRaw) == 0 || typeRaw[0] != '"' || json.Unmarshal(typeRaw, &typ) != nil {
++		return systemOneWireQuestion{}, errors.New("type must be a string")
++	}
++	var instructions string
++	if raw := question["instructions"]; len(raw) == 0 || json.Unmarshal(raw, &instructions) != nil || strings.TrimSpace(instructions) == "" {
++		return systemOneWireQuestion{}, errors.New("instructions must be a non-blank string")
++	}
++	wire := systemOneWireQuestion{Type: typ, Instructions: question["instructions"]}
++	var err error
++	switch typ {
++	case "noul":
++		wire.Criteria, err = translateSystemOneNoulCriteria(question["criteria"])
++	case "choice":
++		wire.Criteria, err = translateSystemOneChoiceCriteria(question["criteria"])
++	case "score":
++		wire.Criteria, err = translateSystemOneScoreCriteria(question["criteria"])
++	default:
++		return systemOneWireQuestion{}, fmt.Errorf("unsupported type %q", typ)
++	}
++	if err != nil {
++		return systemOneWireQuestion{}, err
++	}
++	return wire, nil
++}
++
++// translateSystemOneNoulCriteria renames the true and false descriptions. Null and
++// absent descriptions are omitted. An object without descriptions is omitted.
++func translateSystemOneNoulCriteria(raw json.RawMessage) (json.RawMessage, error) {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
++		return nil, nil
++	}
++	var criteria map[string]json.RawMessage
++	if json.Unmarshal(trimmed, &criteria) != nil || criteria == nil {
++		return nil, errors.New("noul criteria must be an object")
++	}
++	wire := make(map[string]json.RawMessage, 2)
++	for _, key := range slices.Sorted(maps.Keys(criteria)) {
++		var outcome string
++		switch key {
++		case "true":
++			outcome = "true_description"
++		case "false":
++			outcome = "false_description"
++		default:
++			return nil, fmt.Errorf("noul criteria key %q is not true or false", key)
++		}
++		value := bytes.TrimSpace(criteria[key])
++		if bytes.Equal(value, []byte("null")) {
++			continue
++		}
++		var description string
++		if json.Unmarshal(value, &description) != nil {
++			return nil, fmt.Errorf("noul criteria %s must be a string", key)
++		}
++		wire[outcome] = value
++	}
++	if len(wire) == 0 {
++		return nil, nil
++	}
++	return json.Marshal(wire)
++}
++
++// translateSystemOneChoiceCriteria keeps string descriptions and maps null to "".
++func translateSystemOneChoiceCriteria(raw json.RawMessage) (json.RawMessage, error) {
++	var criteria map[string]json.RawMessage
++	if len(raw) == 0 || json.Unmarshal(raw, &criteria) != nil || criteria == nil {
++		return nil, errors.New("choice criteria must be an object")
++	}
++	wire := make(map[string]json.RawMessage, len(criteria))
++	for key, value := range criteria {
++		value = bytes.TrimSpace(value)
++		if bytes.Equal(value, []byte("null")) {
++			wire[key] = json.RawMessage(`""`)
++			continue
++		}
++		var description string
++		if json.Unmarshal(value, &description) != nil {
++			return nil, fmt.Errorf("choice criteria %q must be a string", key)
++		}
++		wire[key] = value
++	}
++	return json.Marshal(wire)
++}
++
++// translateSystemOneScoreCriteria requires a non-empty array of non-blank strings.
++func translateSystemOneScoreCriteria(raw json.RawMessage) (json.RawMessage, error) {
++	var levels []json.RawMessage
++	if len(raw) == 0 || json.Unmarshal(raw, &levels) != nil || len(levels) == 0 {
++		return nil, errors.New("score criteria must be a non-empty array")
++	}
++	for i, level := range levels {
++		var description string
++		if json.Unmarshal(level, &description) != nil || strings.TrimSpace(description) == "" {
++			return nil, fmt.Errorf("score criteria level %d must be a non-blank string", i)
++		}
++	}
++	return raw, nil
++}
++
++// TranslateDecisionsResponse projects one accepted Decisions response into the
++// System One format. Only requested answers are projected, and every requested
++// question must have an answer of the requested type. A missing type tag is
++// synthesized, and answer numbers stay exact. usage comes from the gateway counts
++// of the caller, not from the body. The function returns ErrDecisionsPromptBlocked
++// when prompt_feedback carries a non-blank block_reason and no answer arrived.
++func TranslateDecisionsResponse(responseBody []byte, questionTypes map[string]string, responseModel string, inputTokens, outputTokens int) ([]byte, error) {
++	var root map[string]json.RawMessage
++	if err := json.Unmarshal(responseBody, &root); err != nil || root == nil {
++		return nil, errors.New("Decisions response must be a JSON object")
++	}
++	var answers map[string]json.RawMessage
++	trimmed := bytes.TrimSpace(root["answers"])
++	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && json.Unmarshal(trimmed, &answers) != nil {
++		return nil, errors.New("Decisions answers must be a JSON object")
++	}
++	if systemOnePromptBlocked(root["prompt_feedback"]) && len(answers) == 0 {
++		return nil, ErrDecisionsPromptBlocked
++	}
++	projected := make(map[string]json.RawMessage, len(questionTypes))
++	for _, id := range slices.Sorted(maps.Keys(questionTypes)) {
++		answer, ok := answers[id]
++		if !ok {
++			return nil, fmt.Errorf("answer %q is missing", id)
++		}
++		projectedAnswer, err := projectSystemOneAnswer(id, answer, questionTypes[id])
++		if err != nil {
++			return nil, err
++		}
++		projected[id] = projectedAnswer
++	}
++	var response struct {
++		Model   string                     `json:"model"`
++		Answers map[string]json.RawMessage `json:"answers"`
++		Usage   struct {
++			InputTokens  int `json:"input_tokens"`
++			OutputTokens int `json:"output_tokens"`
++		} `json:"usage"`
++	}
++	response.Model = responseModel
++	response.Answers = projected
++	response.Usage.InputTokens = inputTokens
++	response.Usage.OutputTokens = outputTokens
++	return json.Marshal(response)
++}
++
++// systemOnePromptBlocked reports a prompt_feedback object with a block reason.
++func systemOnePromptBlocked(raw json.RawMessage) bool {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 || trimmed[0] != '{' {
++		return false
++	}
++	var feedback struct {
++		BlockReason string `json:"block_reason"`
++	}
++	return json.Unmarshal(trimmed, &feedback) == nil && strings.TrimSpace(feedback.BlockReason) != ""
++}
++
++// projectSystemOneAnswer checks the type tag and the result field of one answer.
++func projectSystemOneAnswer(id string, raw json.RawMessage, expectedType string) (json.RawMessage, error) {
++	var answer map[string]json.RawMessage
++	if json.Unmarshal(raw, &answer) != nil || answer == nil {
++		return nil, fmt.Errorf("answer %q must be an object", id)
++	}
++	if typeRaw, ok := answer["type"]; ok {
++		var typ string
++		if json.Unmarshal(typeRaw, &typ) != nil || typ != expectedType {
++			return nil, fmt.Errorf("answer %q does not have the requested type", id)
++		}
++	} else {
++		answer["type"] = json.RawMessage(strconv.Quote(expectedType))
++	}
++	value := bytes.TrimSpace(answer[expectedType])
++	switch expectedType {
++	case "noul", "score":
++		if len(value) == 0 || (value[0] != '-' && (value[0] < '0' || value[0] > '9')) {
++			return nil, fmt.Errorf("answer %q must have a numeric %s", id, expectedType)
++		}
++	case "choice":
++		var choice string
++		if len(value) == 0 || value[0] != '"' || json.Unmarshal(value, &choice) != nil || choice == "" {
++			return nil, fmt.Errorf("answer %q must have a non-empty string choice", id)
++		}
++	}
++	return json.Marshal(answer)
++}
+diff --git a/backend/internal/securityaudit/prompt_snapshot.go b/backend/internal/securityaudit/prompt_snapshot.go
+index 407f323..c071d35 100644
+--- a/backend/internal/securityaudit/prompt_snapshot.go
++++ b/backend/internal/securityaudit/prompt_snapshot.go
+@@ -9,6 +9,8 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"unicode/utf8"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/geminidecisions"
+ )
+ 
+ var (
+@@ -84,6 +86,8 @@ func extractProtocolSegments(protocol string, document any) []promptSegment {
+ 	root, _ := document.(map[string]any)
+ 	protocol = strings.ToLower(strings.TrimSpace(protocol))
+ 	switch protocol {
++	case "gemini_decisions":
++		return userPromptSegments(geminidecisions.ExtractText(root))
+ 	case "openai_chat_completions", "openai_chat", "chat_completions":
+ 		return extractChatLikeSegments(root)
+ 	case "anthropic_messages", "claude_messages", "messages":
+diff --git a/backend/internal/server/routes/gateway.go b/backend/internal/server/routes/gateway.go
+index 375d363..417538b 100644
+--- a/backend/internal/server/routes/gateway.go
++++ b/backend/internal/server/routes/gateway.go
+@@ -217,7 +217,13 @@ func RegisterGatewayRoutes(
+ 			h.Gateway.Messages(c)
+ 		})
+ 		// System One carries only JSON text; groupBodyLimit applies the text body limit.
+-		gateway.POST("/systemone", h.Gateway.SystemOne)
++		gateway.POST("/systemone", func(c *gin.Context) {
++			if getGroupPlatform(c) == service.PlatformGemini {
++				h.Gateway.SystemOneDecisions(c)
++				return
++			}
++			h.Gateway.SystemOne(c)
++		})
+ 		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
+ 		// locally, and Anthropic-compatible platforms retain their existing path.
+ 		gateway.POST("/messages/count_tokens", countTokensHandler)
+@@ -366,6 +372,7 @@ func RegisterGatewayRoutes(
+ 	gemini.Use(compositeGeminiTarget)
+ 	gemini.Use(requireGroupGoogle)
+ 	{
++		gemini.POST("/decisions", h.Gateway.GeminiV1BetaDecisions)
+ 		gemini.GET("/models", h.Gateway.GeminiV1BetaListModels)
+ 		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
+ 		// Gin treats ":" as a param marker, but Gemini uses "{model}:{action}" in the same segment.
+@@ -634,6 +641,18 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
+ 		apiKey, ok := middleware.GetAPIKeyFromContext(c)
+ 		if ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+ 			model := compositeGeminiModelFromParams(c)
++			if model == "" && c.Request.Method == http.MethodPost && c.FullPath() == handler.EndpointGeminiV1BetaDecisions {
++				body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
++				if err != nil {
++					if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
++						return
++					}
++					middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_route", err)
++					return
++				}
++				model = strings.TrimPrefix(requestmodel.FromBodyForRoute(c.FullPath(), c.GetHeader("Content-Type"), body), "models/")
++				requestmodel.ResetRequestBody(c.Request, body)
++			}
+ 			if model != "" {
+ 				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
+ 				if err != nil {
+diff --git a/backend/internal/server/routes/prompt_audit_route_coverage_test.go b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
+index 64b33d9..9c5afb8 100644
+--- a/backend/internal/server/routes/prompt_audit_route_coverage_test.go
++++ b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
+@@ -29,7 +29,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
+ 
+ 	audited := map[string][]string{
+ 		"/messages":                 {"gateway_handler.go", "openai_gateway_handler.go"},
+-		"/systemone":                {"gateway_systemone.go"},
++		"/systemone":                {"gateway_systemone.go", "gemini_decisions_handler.go"},
+ 		"/responses":                {"gateway_handler_responses.go", "openai_gateway_handler.go"},
+ 		"/responses/*subpath":       {"gateway_handler_responses.go", "openai_gateway_handler.go"},
+ 		"/chat/completions":         {"gateway_handler_chat_completions.go", "openai_chat_completions.go"},
+@@ -48,6 +48,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
+ 		"/videos/extensions":        {"grok_media.go"},
+ 		"/models/*modelAction":      {"gemini_v1beta_handler.go"},
+ 		"/cachedContents":           {"gemini_cached_contents_handler.go"},
++		"/decisions":                {"gemini_decisions_handler.go"},
+ 		"/tts":                      {"grok_audio.go"},
+ 		"/web_search":               {"gateway_web_search.go"},
+ 		"/x_search":                 {"gateway_web_search.go"},
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index 5790683..a759408 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -794,6 +794,12 @@ func (s *BillingService) initFallbackPricing() {
+ 		SupportsCacheBreakdown: false,
+ 	}
+ 
++	// Gemini Decisions bills input tokens only: $0.10 per million tokens.
++	s.fallbackPrices["gemini-decision-1"] = &ModelPricing{
++		InputPricePerToken:     0.10 / 1_000_000,
++		CacheReadPricePerToken: 0.10 / 1_000_000,
++	}
++
+ 	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
+ 	s.fallbackPrices["jev-latest"] = &ModelPricing{
+ 		InputPricePerToken:  0.042 / 1_000_000,
+@@ -1156,6 +1162,9 @@ func (s *BillingService) initFallbackPricing() {
+ // getFallbackPricing 根据模型系列获取回退价格
+ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
++	if modelLower == "gemini-decision-1" {
++		return s.fallbackPrices["gemini-decision-1"]
++	}
+ 	if modelLower == "gpt-image-2.6-flare" || modelLower == "gpt-image-2.6-sunburst" {
+ 		p := openAIGPTImage25FallbackPricing
+ 		return &ModelPricing{
+diff --git a/backend/internal/service/content_moderation_input.go b/backend/internal/service/content_moderation_input.go
+index 06b8ccc..6136221 100644
+--- a/backend/internal/service/content_moderation_input.go
++++ b/backend/internal/service/content_moderation_input.go
+@@ -2,10 +2,13 @@ package service
+ 
+ import (
+ 	"crypto/rand"
++	"encoding/json"
+ 	"fmt"
+ 	"math/big"
+ 	"strings"
+ 
++	"github.com/Wei-Shaw/sub2api/internal/pkg/geminidecisions"
++
+ 	"github.com/tidwall/gjson"
+ )
+ 
+@@ -35,6 +38,11 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
+ 	var parts []string
+ 	var images []string
+ 	switch protocol {
++	case "gemini_decisions":
++		var root map[string]any
++		if json.Unmarshal(body, &root) == nil {
++			parts = geminidecisions.ExtractText(root)
++		}
+ 	case ContentModerationProtocolAnthropicMessages:
+ 		collector.collectLastAnthropicUserMessage(gjson.GetBytes(body, "messages"), &parts, &images)
+ 	case ContentModerationProtocolOpenAIChat:
+diff --git a/backend/internal/service/gateway_forward.go b/backend/internal/service/gateway_forward.go
+index 17ce62f..0b26b4b 100644
+--- a/backend/internal/service/gateway_forward.go
++++ b/backend/internal/service/gateway_forward.go
+@@ -987,6 +987,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
+ 	}
+ 	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
+ 	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
++	// The Decisions bridge bills other models than the scheduler's selection key.
++	if bridge, ok := decisionsBridgeRestrictionFromContext(ctx); ok {
++		billingModel = resolveDecisionsRestrictionModel(bridge, mapping.BillingModelSource)
++	}
+ 	if billingModel == "" {
+ 		return false
+ 	}
+@@ -1019,6 +1023,9 @@ func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context,
+ 		return false
+ 	}
+ 	upstreamModel := resolveAccountUpstreamModel(account, requestedModel)
++	if bridge, ok := decisionsBridgeRestrictionFromContext(ctx); ok {
++		upstreamModel = resolveDecisionsUpstreamModel(ctx, account, bridge.effectiveModel, bridge.channelMapping.Mapped)
++	}
+ 	if upstreamModel == "" {
+ 		return false
+ 	}
+diff --git a/backend/internal/service/gemini_decisions_service.go b/backend/internal/service/gemini_decisions_service.go
+new file mode 100644
+index 0000000..c716426
+--- /dev/null
++++ b/backend/internal/service/gemini_decisions_service.go
+@@ -0,0 +1,283 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/geminidecisions"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
++	"github.com/gin-gonic/gin"
++)
++
++// GeminiDecisionsForwardResult carries a native response and billing metadata.
++type GeminiDecisionsForwardResult struct {
++	ForwardResult
++	StatusCode int
++	Body       []byte
++}
++
++// GeminiDecisionsUpstreamError preserves a terminal upstream status and body.
++type GeminiDecisionsUpstreamError struct {
++	StatusCode int
++	Body       []byte
++}
++
++func (e *GeminiDecisionsUpstreamError) Error() string {
++	return fmt.Sprintf("Gemini Decisions upstream rejected request with status %d", e.StatusCode)
++}
++
++// IsGeminiDecisionsAccount excludes OAuth, Vertex, and Antigravity accounts.
++func IsGeminiDecisionsAccount(account *Account) bool {
++	return account != nil && account.Platform == PlatformGemini && account.Type == AccountTypeAPIKey
++}
++
++// GeminiDecisionsExclusions filters the scheduler's effective group before selection.
++func (s *GatewayService) GeminiDecisionsExclusions(ctx context.Context, groupID *int64) (map[int64]struct{}, error) {
++	group, effectiveID, err := s.checkClaudeCodeRestriction(ctx, groupID)
++	if err != nil {
++		return nil, err
++	}
++	ctx = s.withGroupContext(ctx, group)
++	accounts, _, err := s.listSchedulableAccounts(ctx, effectiveID, PlatformGemini, false)
++	if err != nil {
++		return nil, err
++	}
++	excluded := make(map[int64]struct{})
++	for i := range accounts {
++		if !IsGeminiDecisionsAccount(&accounts[i]) {
++			excluded[accounts[i].ID] = struct{}{}
++		}
++	}
++	return excluded, nil
++}
++
++// RecordDecisionsResponseError records one fixed response_error ops event for an
++// accepted Decisions response that the gateway could not read or project.
++func RecordDecisionsResponseError(c *gin.Context, account *Account, statusCode int, requestID, message string) {
++	setOpsUpstreamError(c, statusCode, message, "")
++	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
++		ProxyID:            opsUpstreamProxyID(account),
++		ProxyName:          opsUpstreamProxyName(account),
++		Platform:           account.Platform,
++		AccountID:          account.ID,
++		AccountName:        account.Name,
++		UpstreamStatusCode: statusCode,
++		UpstreamRequestID:  requestID,
++		Kind:               "response_error",
++		Message:            message,
++	})
++}
++
++// ForwardDecisions sends one request and returns response bytes with billing metadata.
++func (s *GeminiMessagesCompatService) ForwardDecisions(ctx context.Context, c *gin.Context, account *Account, model, bodyModel string, body []byte) (*GeminiDecisionsForwardResult, error) {
++	start := time.Now()
++	apiKey := strings.TrimSpace(account.GetCredential("api_key"))
++	if apiKey == "" {
++		return nil, errors.New("Gemini API key is missing")
++	}
++	upstreamModel := strings.TrimPrefix(strings.TrimSpace(account.GetMappedModel(model)), "models/")
++	if upstreamModel == "" {
++		upstreamModel = model
++	}
++	// Only the bridge resolves account claims. A channel mapping on the request
++	// then wins over the claim.
++	if bridge, isBridge := decisionsBridgeRestrictionFromContext(ctx); isBridge {
++		upstreamModel = resolveDecisionsUpstreamModel(ctx, account, model, bridge.channelMapping.Mapped)
++	}
++	if upstreamModel != bodyModel {
++		var err error
++		body, err = geminidecisions.RewriteModel(body, upstreamModel)
++		if err != nil {
++			return nil, err
++		}
++	}
++	SetOpsUpstreamModel(c, upstreamModel)
++	baseURL, err := s.validateUpstreamBaseURL(account.GetGeminiBaseURL(geminicli.AIStudioBaseURL))
++	if err != nil {
++		return nil, err
++	}
++	upstreamURL := strings.TrimRight(baseURL, "/") + "/v1beta/decisions"
++	proxyURL := ""
++	if account.ProxyID != nil && account.Proxy != nil {
++		proxyURL = account.Proxy.URL()
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(body))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("x-goog-api-key", apiKey)
++	account.ApplyHeaderOverrides(ctx, req.Header)
++	resp, responseErr := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
++	accepted := resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
++	if responseErr != nil && !accepted {
++		if resp != nil && resp.Body != nil {
++			_ = resp.Body.Close()
++		}
++		return nil, s.handleUpstreamTransportError(ctx, c, account, responseErr)
++	}
++	requestID := resp.Header.Get("x-request-id")
++	if requestID == "" {
++		requestID = resp.Header.Get("x-goog-request-id")
++	}
++	if accepted {
++		var respBody []byte
++		if responseErr == nil {
++			respBody, responseErr = ReadUpstreamResponseBody(resp.Body, s.cfg, c, nil)
++		}
++		if resp.Body != nil {
++			_ = resp.Body.Close()
++		}
++		var input, cache, output int
++		if responseErr == nil {
++			input, cache, output, responseErr = geminidecisions.ParseUsage(respBody)
++		}
++		if responseErr != nil {
++			const message = "Cannot read Decisions response"
++			RecordDecisionsResponseError(c, account, resp.StatusCode, requestID, message)
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			return nil, fmt.Errorf("%s: %w", message, responseErr)
++		}
++		return &GeminiDecisionsForwardResult{
++			ForwardResult: ForwardResult{
++				RequestID:       requestID,
++				UpstreamHeaders: resp.Header.Clone(),
++				Model:           model,
++				UpstreamModel:   upstreamModel,
++				Usage: ClaudeUsage{
++					InputTokens:          input,
++					CacheReadInputTokens: cache,
++					OutputTokens:         output,
++				},
++				Duration: time.Since(start),
++			},
++			StatusCode: resp.StatusCode,
++			Body:       respBody,
++		}, nil
++	}
++	respBody := s.readUpstreamErrorBody(resp)
++	if resp.Body != nil {
++		_ = resp.Body.Close()
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
++	setOpsUpstreamError(c, resp.StatusCode, upstreamMessage, "")
++	event := OpsUpstreamErrorEvent{
++		ProxyID:            opsUpstreamProxyID(account),
++		ProxyName:          opsUpstreamProxyName(account),
++		Platform:           account.Platform,
++		AccountID:          account.ID,
++		AccountName:        account.Name,
++		UpstreamStatusCode: resp.StatusCode,
++		UpstreamRequestID:  requestID,
++		Kind:               "http_error",
++		Message:            upstreamMessage,
++	}
++	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusRequestEntityTooLarge && resp.StatusCode != http.StatusUnprocessableEntity {
++		shouldDisable := false
++		if s.rateLimitService != nil {
++			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
++		}
++		if s.shouldFailoverGeminiUpstreamError(resp.StatusCode) || shouldDisable {
++			event.Kind = "failover"
++			appendOpsUpstreamError(c, event)
++			return nil, &UpstreamFailoverError{
++				StatusCode:      resp.StatusCode,
++				ResponseBody:    respBody,
++				ResponseHeaders: resp.Header.Clone(),
++			}
++		}
++	}
++	appendOpsUpstreamError(c, event)
++	return nil, &GeminiDecisionsUpstreamError{
++		StatusCode: resp.StatusCode,
++		Body:       respBody,
++	}
++}
++
++// decisionsBridgeRestriction carries the models that a bridged request bills and
++// forwards. The scheduler selects with the public ownership key instead.
++type decisionsBridgeRestriction struct {
++	requestedModel string
++	effectiveModel string
++	channelMapping ChannelMappingResult
++}
++
++type decisionsBridgeRestrictionKey struct{}
++
++// WithDecisionsBridgeRestriction stores the billing and forwarding models of a
++// bridged request. Channel pricing restrictions and account forwarding read them.
++func WithDecisionsBridgeRestriction(ctx context.Context, requestedModel, effectiveModel string, channelMapping ChannelMappingResult) context.Context {
++	return context.WithValue(ctx, decisionsBridgeRestrictionKey{}, decisionsBridgeRestriction{
++		requestedModel: requestedModel, effectiveModel: effectiveModel, channelMapping: channelMapping,
++	})
++}
++
++func decisionsBridgeRestrictionFromContext(ctx context.Context) (decisionsBridgeRestriction, bool) {
++	restriction, ok := ctx.Value(decisionsBridgeRestrictionKey{}).(decisionsBridgeRestriction)
++	return restriction, ok
++}
++
++// GeminiDecisionsOwnershipModel returns the raw public model of an account-owned
++// Composite route. The scheduler and the account mapping match this exact key, so
++// a leading "models/" prefix stays.
++func GeminiDecisionsOwnershipModel(ctx context.Context) string {
++	if source, ok := CompositeRouteSourceFromContext(ctx); !ok || source != CompositeRouteSourceAccount {
++		return ""
++	}
++	publicModel, _ := RequestedPublicModelFromContext(ctx)
++	return publicModel
++}
++
++// resolveDecisionsUpstreamModel returns the model that one account receives. A
++// direct account mapping wins. An account-owned Composite route then supplies
++// the claim of its public key, unless a channel mapping already moved the model.
++// The TypeSafe alias never reaches Google.
++func resolveDecisionsUpstreamModel(ctx context.Context, account *Account, effectiveModel string, channelMapped bool) string {
++	upstreamModel := effectiveModel
++	if mapped := strings.TrimPrefix(strings.TrimSpace(account.GetMappedModel(effectiveModel)), "models/"); mapped != "" && mapped != effectiveModel {
++		upstreamModel = mapped
++	} else if !channelMapped {
++		if publicModel := GeminiDecisionsOwnershipModel(ctx); publicModel != "" {
++			if claimed := strings.TrimPrefix(strings.TrimSpace(account.GetMappedModel(publicModel)), "models/"); claimed != "" && claimed != typesafe.JevLatestModel {
++				upstreamModel = claimed
++			}
++		}
++	}
++	if upstreamModel == "" || upstreamModel == typesafe.JevLatestModel {
++		upstreamModel = effectiveModel
++		if effectiveModel == "" || effectiveModel == typesafe.JevLatestModel {
++			upstreamModel = geminidecisions.GeminiDecisionsModel
++		}
++	}
++	return upstreamModel
++}
++
++// resolveDecisionsRestrictionModel returns the model that channel pricing
++// restrictions check for a bridged request. It matches the model that RecordUsage
++// bills. The upstream source returns "", because that check runs per account.
++func resolveDecisionsRestrictionModel(bridge decisionsBridgeRestriction, billingSource string) string {
++	switch billingSource {
++	case BillingModelSourceRequested:
++		return bridge.requestedModel
++	case BillingModelSourceUpstream:
++		return ""
++	case BillingModelSourceChannelMapped:
++		if bridge.channelMapping.Mapped {
++			return bridge.channelMapping.MappedModel
++		}
++		return bridge.requestedModel
++	default:
++		return bridge.effectiveModel
++	}
++}
