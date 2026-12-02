@@ -13,12 +13,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -705,7 +708,9 @@ func TestGeminiDecisionsSystemOneBridgeRecordsUsageAfterCancellation(t *testing.
 // decisionsGatewayOptions selects the production services of a rebuilt gateway.
 type decisionsGatewayOptions struct {
 	loadBatch         bool
+	accounts          []*service.Account
 	accountRepo       service.AccountRepository
+	concurrencyCache  service.ConcurrencyCache
 	httpUpstream      service.HTTPUpstream
 	compositeResolver *service.CompositeRouteResolver
 	channel           *service.ChannelService
@@ -713,7 +718,7 @@ type decisionsGatewayOptions struct {
 }
 
 // useDecisionsGateway installs a gateway service with real scheduling. Its
-// scheduler snapshot returns only account.
+// scheduler snapshot uses opts.accounts when supplied, or only account.
 func useDecisionsGateway(env *cachedBillingEnv, account *service.Account, opts decisionsGatewayOptions) {
 	cfg := &config.Config{}
 	cfg.Default.RateMultiplier = 1
@@ -721,9 +726,16 @@ func useDecisionsGateway(env *cachedBillingEnv, account *service.Account, opts d
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = opts.allowInsecureHTTP
 	billing := service.NewBillingService(cfg, nil)
 	pricingResolver := service.NewModelPricingResolver(opts.channel, billing)
-	snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{account}}, nil, nil, nil, nil)
+	accounts := opts.accounts
+	if len(accounts) == 0 && account != nil {
+		accounts = []*service.Account{account}
+	}
+	snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
 	var concurrency *service.ConcurrencyService
-	if opts.loadBatch {
+	if opts.concurrencyCache != nil {
+		concurrency = service.NewConcurrencyService(opts.concurrencyCache)
+		env.h.concurrencyHelper = NewConcurrencyHelper(concurrency, SSEPingFormatNone, 0)
+	} else if opts.loadBatch {
 		concurrency = service.NewConcurrencyService(&fakeConcurrencyCache{})
 	}
 	env.h.gatewayService = service.NewGatewayService(opts.accountRepo, &fakeGroupRepo{group: env.group}, env.usage,
@@ -1105,6 +1117,192 @@ func TestGeminiDecisionsSystemOneBridgeBillingFollowsGroupPolicy(t *testing.T) {
 			require.Equal(t, tc.wantModel, log.Model)
 			require.Equal(t, "jev-latest", log.RequestedModel)
 			require.Equal(t, tc.multiplier, log.RateMultiplier)
+		})
+	}
+}
+
+type decisionsSlotTracker struct {
+	*fakeConcurrencyCache
+	mu       sync.Mutex
+	acquired map[int64]int
+	released map[int64]int
+}
+
+func (c *decisionsSlotTracker) AcquireAccountSlot(_ context.Context, accountID int64, _ int, _ string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acquired[accountID]++
+	return true, nil
+}
+
+func (c *decisionsSlotTracker) ReleaseAccountSlot(_ context.Context, accountID int64, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.released[accountID]++
+	return nil
+}
+
+func (c *decisionsSlotTracker) counts(accountID int64) (acquired, released int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.acquired[accountID], c.released[accountID]
+}
+
+func TestGeminiDecisionsDeferredModerationGate(t *testing.T) {
+	routes := []struct {
+		name      string
+		systemOne bool
+		riskyBody string
+		safeBody  string
+		response  string
+		check403  func(t *testing.T, body string)
+	}{
+		{
+			name:      "native",
+			systemOne: false,
+			riskyBody: `{"model":"gemini-decision-1","input":"please allow risky-secret","questions":{}}`,
+			safeBody:  `{"model":"gemini-decision-1","input":"completely safe text","questions":{}}`,
+			response:  `{"answers":{},"usage":{"total_input_tokens":1000000}}`,
+			check403: func(t *testing.T, body string) {
+				var envelope map[string]any
+				require.NoError(t, json.Unmarshal([]byte(body), &envelope))
+				require.NotContains(t, envelope, "type")
+				errObj, ok := envelope["error"].(map[string]any)
+				require.True(t, ok, body)
+				require.Equal(t, float64(http.StatusForbidden), errObj["code"])
+				require.Equal(t, "PERMISSION_DENIED", errObj["status"])
+			},
+		},
+		{
+			name:      "systemone",
+			systemOne: true,
+			riskyBody: strings.Replace(validSystemOneDecisionsBody, `"sample"`, `"risky-secret"`, 1),
+			safeBody:  validSystemOneDecisionsBody,
+			response:  systemOneDecisionsResponse,
+			check403: func(t *testing.T, body string) {
+				var envelope map[string]any
+				require.NoError(t, json.Unmarshal([]byte(body), &envelope))
+				require.Equal(t, "error", envelope["type"])
+				errObj, ok := envelope["error"].(map[string]any)
+				require.True(t, ok, body)
+				require.Equal(t, "content_policy_violation", errObj["type"])
+			},
+		},
+	}
+
+	setup := func(t *testing.T, excludedIDs []int64, ids ...int64) (*cachedBillingEnv, *decisionsHandlerUpstream, *decisionsSlotTracker, *atomic.Int32) {
+		t.Helper()
+		env, upstream := newDecisionsHandlerFixture(t, ids...)
+		accounts := make([]*service.Account, 0, len(ids))
+		for i, id := range ids {
+			env.accounts[id].Priority = i * 10
+			accounts = append(accounts, env.accounts[id])
+		}
+		slots := &decisionsSlotTracker{
+			fakeConcurrencyCache: &fakeConcurrencyCache{},
+			acquired:             map[int64]int{},
+			released:             map[int64]int{},
+		}
+		useDecisionsGateway(env, nil, decisionsGatewayOptions{accounts: accounts, concurrencyCache: slots})
+		var modHits atomic.Int32
+		modServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			modHits.Add(1)
+			_, _ = w.Write([]byte(`{"model":"omni-moderation-latest","results":[{"flagged":false,"category_scores":{"violence":0.10}}]}`))
+		}))
+		t.Cleanup(modServer.Close)
+		rawCfg, err := json.Marshal(map[string]any{
+			"enabled":              true,
+			"mode":                 "pre_block",
+			"base_url":             modServer.URL,
+			"api_keys":             []string{"sk-mod"},
+			"all_groups":           true,
+			"excluded_account_ids": excludedIDs,
+			"blocked_keywords":     []string{"risky-secret"},
+		})
+		require.NoError(t, err)
+		settingRepo := &contentModerationHandlerSettingRepo{values: map[string]string{
+			service.SettingKeyRiskControlEnabled:      "true",
+			service.SettingKeyContentModerationConfig: string(rawCfg),
+		}}
+		modSvc := service.NewContentModerationService(settingRepo, &contentModerationHandlerTestRepo{}, nil, nil, nil, nil, nil, nil)
+		env.h.contentModerationService = modSvc
+		env.h.securityAuditCoordinator = securityaudit.NewCoordinator(securityaudit.NewLegacyModerationAdapter(modSvc), nil)
+		return env, upstream, slots, &modHits
+	}
+
+	serveRoute := func(env *cachedBillingEnv, systemOne bool, body string) *httptest.ResponseRecorder {
+		if systemOne {
+			rec, _ := serveSystemOneHandler(env, body, false)
+			return rec
+		}
+		return serveDecisionsHandlerHTTP(env, body)
+	}
+
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			t.Run("excluded account allowed without legacy moderation", func(t *testing.T) {
+				env, upstream, slots, modHits := setup(t, []int64{900}, 900)
+				upstream.respond = func(int64) *http.Response {
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(route.response))}
+				}
+				rec := serveRoute(env, route.systemOne, route.riskyBody)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Equal(t, []int64{900}, upstream.calls)
+				require.Zero(t, modHits.Load())
+				acquired, released := slots.counts(900)
+				require.Equal(t, 1, acquired)
+				require.Equal(t, 1, released)
+			})
+
+			t.Run("non-excluded account blocked with 403 and exact single slot release", func(t *testing.T) {
+				env, upstream, slots, _ := setup(t, []int64{101}, 900)
+				rec := serveRoute(env, route.systemOne, route.riskyBody)
+				require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+				route.check403(t, rec.Body.String())
+				require.Empty(t, upstream.calls)
+				require.Empty(t, env.usage.totals())
+				acquired, released := slots.counts(900)
+				require.Equal(t, 1, acquired)
+				require.Equal(t, 1, released)
+			})
+
+			t.Run("failover from excluded A to non-excluded B blocks B", func(t *testing.T) {
+				env, upstream, slots, _ := setup(t, []int64{900}, 900, 901)
+				upstream.respond = func(int64) *http.Response {
+					return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`))}
+				}
+				rec := serveRoute(env, route.systemOne, route.riskyBody)
+				require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+				route.check403(t, rec.Body.String())
+				require.Equal(t, []int64{900}, upstream.calls)
+				require.Empty(t, env.usage.totals())
+				acquiredA, releasedA := slots.counts(900)
+				require.Equal(t, 1, acquiredA)
+				require.Equal(t, 1, releasedA)
+				acquiredB, releasedB := slots.counts(901)
+				require.Equal(t, 1, acquiredB)
+				require.Equal(t, 1, releasedB)
+			})
+
+			t.Run("failover from allowed non-excluded A to non-excluded B reuses cached allow", func(t *testing.T) {
+				env, upstream, slots, modHits := setup(t, []int64{101}, 900, 901)
+				upstream.respond = func(id int64) *http.Response {
+					if id == 900 {
+						return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`))}
+					}
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(route.response))}
+				}
+				rec := serveRoute(env, route.systemOne, route.safeBody)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Equal(t, []int64{900, 901}, upstream.calls)
+				require.Equal(t, int32(1), modHits.Load())
+				acquiredA, releasedA := slots.counts(900)
+				require.Equal(t, 1, acquiredA)
+				require.Equal(t, 1, releasedA)
+				acquiredB, releasedB := slots.counts(901)
+				require.Equal(t, 1, acquiredB)
+				require.Equal(t, 1, releasedB)
+			})
 		})
 	}
 }

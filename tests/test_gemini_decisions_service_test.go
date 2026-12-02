@@ -464,12 +464,22 @@ func TestGeminiDecisionsTransportErrorKeepsClassificationWithoutRetry(t *testing
 }
 
 func TestGeminiDecisionsModerationTextOnly(t *testing.T) {
-	input := ExtractContentModerationInput("gemini_decisions", []byte(`{"model":"gemini-decision-1","input":[{"type":"text","text":"plain text"},{"type":"image","data":"secret-base64","uri":"https://media.example/secret"}],"questions":{"q":{"instructions":"Question","criteria":{"a":"Choice"}}}}`))
-	require.Contains(t, input.Text, "plain text")
-	require.Contains(t, input.Text, "Question")
-	require.Contains(t, input.Text, "Choice")
-	require.NotContains(t, input.Text, "secret")
+	body := []byte(`{"model":"gemini-decision-1","input":[{"type":"text","text":"plain text <system-reminder>keep-me</system-reminder>"},{"type":"image","data":"secret-base64","uri":"https://media.example/secret"}],"questions":{"q":{"instructions":"Question","criteria":{"a":"Choice"}}}}`)
+	input := ExtractContentModerationInput("gemini_decisions", body)
+	fast, keywords := extractContentModerationInputFast("gemini_decisions", body, true, false)
+	for _, text := range []string{input.Text, fast.Text, keywords} {
+		require.Contains(t, text, "plain text")
+		require.Contains(t, text, "<system-reminder>keep-me</system-reminder>")
+		require.Contains(t, text, "Question")
+		require.Contains(t, text, "Choice")
+		require.NotContains(t, text, "secret")
+	}
 	require.Empty(t, input.Images)
+	require.Empty(t, fast.Images)
+
+	fastNoKW, noKeywords := extractContentModerationInputFast("gemini_decisions", body, false, false)
+	require.Equal(t, fast.Text, fastNoKW.Text)
+	require.Empty(t, noKeywords)
 }
 
 func TestGeminiDecisionsNativeForwardKeepsTheAccountMappingTarget(t *testing.T) {

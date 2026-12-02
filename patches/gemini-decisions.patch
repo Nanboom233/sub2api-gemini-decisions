@@ -25,10 +25,10 @@ index 11ddc06..a7fc166 100644
  		}
 diff --git a/backend/internal/handler/gemini_decisions_handler.go b/backend/internal/handler/gemini_decisions_handler.go
 new file mode 100644
-index 0000000..c5fdb54
+index 0000000..0f2ddef
 --- /dev/null
 +++ b/backend/internal/handler/gemini_decisions_handler.go
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,415 @@
 +package handler
 +
 +import (
@@ -238,6 +238,10 @@ index 0000000..c5fdb54
 +		return
 +	}
 +	fs := NewFailoverState(h.maxAccountSwitches, false)
++	writeAuditError := googleSecurityAuditError
++	if req.systemOne {
++		writeAuditError = h.anthropicSecurityAuditError
++	}
 +	for {
 +		if failoverClientGone(c) {
 +			return
@@ -263,6 +267,9 @@ index 0000000..c5fdb54
 +			return
 +		}
 +		account := selection.Account
++		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), writeAuditError) {
++			return
++		}
 +		accountRelease := selection.ReleaseFunc
 +		if !selection.Acquired {
 +			if selection.WaitPlan == nil {
@@ -985,10 +992,10 @@ index 64b33d9..9c5afb8 100644
  		"/web_search":               {"gateway_web_search.go"},
  		"/x_search":                 {"gateway_web_search.go"},
 diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
-index 5790683..a759408 100644
+index bd50b1e..97422bf 100644
 --- a/backend/internal/service/billing_service.go
 +++ b/backend/internal/service/billing_service.go
-@@ -794,6 +794,12 @@ func (s *BillingService) initFallbackPricing() {
+@@ -790,6 +790,12 @@ func (s *BillingService) initFallbackPricing() {
  		SupportsCacheBreakdown: false,
  	}
  
@@ -1001,7 +1008,7 @@ index 5790683..a759408 100644
  	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
  	s.fallbackPrices["jev-latest"] = &ModelPricing{
  		InputPricePerToken:  0.042 / 1_000_000,
-@@ -1156,6 +1162,9 @@ func (s *BillingService) initFallbackPricing() {
+@@ -1152,6 +1158,9 @@ func (s *BillingService) initFallbackPricing() {
  // getFallbackPricing 根据模型系列获取回退价格
  func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
  	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
@@ -1012,7 +1019,7 @@ index 5790683..a759408 100644
  		p := openAIGPTImage25FallbackPricing
  		return &ModelPricing{
 diff --git a/backend/internal/service/content_moderation_input.go b/backend/internal/service/content_moderation_input.go
-index 06b8ccc..6136221 100644
+index acee42f..85858dc 100644
 --- a/backend/internal/service/content_moderation_input.go
 +++ b/backend/internal/service/content_moderation_input.go
 @@ -2,10 +2,13 @@ package service
@@ -1029,17 +1036,20 @@ index 06b8ccc..6136221 100644
  	"github.com/tidwall/gjson"
  )
  
-@@ -35,6 +38,11 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
- 	var parts []string
- 	var images []string
+@@ -55,6 +58,14 @@ func extractContentModerationInputCore(protocol string, body []byte, filterRemin
+ 		imagesPtr = &images
+ 	}
  	switch protocol {
 +	case "gemini_decisions":
 +		var root map[string]any
 +		if json.Unmarshal(body, &root) == nil {
 +			parts = geminidecisions.ExtractText(root)
++			if keywordParts != nil {
++				*keywordParts = append(*keywordParts, parts...)
++			}
 +		}
  	case ContentModerationProtocolAnthropicMessages:
- 		collector.collectLastAnthropicUserMessage(gjson.GetBytes(body, "messages"), &parts, &images)
+ 		collector.collectLastAnthropicUserMessage(gjson.GetBytes(body, "messages"), &parts, imagesPtr)
  	case ContentModerationProtocolOpenAIChat:
 diff --git a/backend/internal/service/gateway_forward.go b/backend/internal/service/gateway_forward.go
 index 17ce62f..0b26b4b 100644
