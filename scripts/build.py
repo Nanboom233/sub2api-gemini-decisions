@@ -20,6 +20,7 @@ UPSTREAM = "https://github.com/Wei-Shaw/sub2api.git"
 PNPM = "pnpm@12.16.1"
 TARGETS = (("linux", "amd64"), ("linux", "arm64"), ("darwin", "amd64"), ("darwin", "arm64"), ("windows", "amd64"))
 PTERM = "github.com/pterm/pterm@v0.12.84"
+GO_BUILD_FLAGS = "-trimpath -gcflags=all=-dwarf=false"
 
 
 def resolve_upstream_tag():
@@ -104,7 +105,7 @@ def prepare_installer(workspace, tree, root, plugins, env):
     lines = (tree / "backend/go.mod").read_text().splitlines()
     directives = [line for line in lines if line.startswith(("go ", "toolchain "))]
     (staging / "go.mod").write_text("module sub2api-plugins-installer\n\n" + "\n".join(directives) + "\n")
-    dependency_env = dict(env, GOFLAGS="-mod=mod")
+    dependency_env = dict(env, GOFLAGS=f"-mod=mod {GO_BUILD_FLAGS}")
     run(["go", "get", PTERM], staging, dependency_env)
     run(["go", "mod", "tidy"], staging, dependency_env)
     collect_licenses(staging, root, plugins)
@@ -174,7 +175,7 @@ def build_environment(tag):
     env = os.environ.copy()
     for name in ("GOOS", "GOARCH", "CGO_ENABLED"):
         env.pop(name, None)
-    env.update(GOFLAGS="-mod=readonly", PYTHONDONTWRITEBYTECODE="1", SUB2API_BUILD_VERSION=tag.removeprefix("v"), SUB2API_PNPM=PNPM)
+    env.update(GOFLAGS=f"-mod=readonly {GO_BUILD_FLAGS}", PYTHONDONTWRITEBYTECODE="1", SUB2API_BUILD_VERSION=tag.removeprefix("v"), SUB2API_PNPM=PNPM)
     env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
     env.setdefault("COREPACK_ENABLE_AUTO_PIN", "0")
     env["COREPACK_ENABLE_PROJECT_SPEC"] = "0"
@@ -233,13 +234,17 @@ def prepare(root, workspace, tag):
     test_entries(root, tree, env, staging, common=True if root in plugins else None)
 
 
+def installer_cache(workspace):
+    return workspace / "installer-gocache"
+
+
 def installer(workspace, tag, target):
     system, arch = target.split("-")
     staging = workspace / "installer"
     embed_payloads(workspace, staging, tag, (target, f"linux-{arch}"))
     binary = workspace / "installers" / artifact_name(system, arch, tag, installer=True)
     binary.parent.mkdir(exist_ok=True)
-    env = dict(build_environment(tag), GOOS=system, GOARCH=arch, CGO_ENABLED="0")
+    env = dict(build_environment(tag), GOOS=system, GOARCH=arch, CGO_ENABLED="0", GOCACHE=str(installer_cache(workspace)))
     run(["go", "build", "-trimpath", f"-ldflags=-s -w -X main.buildVersion={tag.removeprefix('v')}", "-o", binary, "."], staging, env)
     return binary
 
@@ -268,12 +273,15 @@ def build(root, workspace, tag, selected=None):
 
 
 def resume(root, workspace, tag, selected):
-    prepare(root, workspace, tag)
-    for target in sorted(set(required_servers(selected)) - set(common_targets())):
-        server(workspace, tag, target)
-    for target in selected:
-        installer(workspace, tag, target)
-    return publish(root, workspace, tag, selected)
+    try:
+        prepare(root, workspace, tag)
+        for target in sorted(set(required_servers(selected)) - set(common_targets())):
+            server(workspace, tag, target)
+        for target in selected:
+            installer(workspace, tag, target)
+        return publish(root, workspace, tag, selected)
+    finally:
+        shutil.rmtree(installer_cache(workspace), ignore_errors=True)
 
 
 def stage_outputs(tag, selected):

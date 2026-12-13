@@ -159,6 +159,7 @@ class BuildTests(unittest.TestCase):
                 metadata = "main.buildVersion" if args[-1] == "." else "main.Version"
                 self.assertIn(f"{metadata}=1.2.3-rc.4", next(arg for arg in args if arg.startswith("-ldflags=")))
                 if args[-1] == ".":
+                    self.assertEqual(env["GOCACHE"], str(Path(cwd).parent / "installer-gocache"))
                     selected = sorted(path.name for path in (Path(cwd) / "payloads").iterdir())
                     self.assertEqual(selected, sorted({f'{env["GOOS"]}-{env["GOARCH"]}.gz', f'linux-{env["GOARCH"]}.gz'}))
                 if failure != "publish-missing" or args[-1] != ".":
@@ -186,13 +187,17 @@ class BuildTests(unittest.TestCase):
                 request = lookup.call_args.args[0]
                 self.assertEqual(request.full_url, "https://api.github.com/repos/Wei-Shaw/sub2api/releases/latest")
                 self.assertFalse(request.has_header("Authorization"))
+            self.assertEqual(build.build_environment(TAG)["GOFLAGS"], "-mod=readonly -trimpath -gcflags=all=-dwarf=false")
             selected = ["darwin-arm64"]
             with patch.object(build, "run", self.runner(seed, calls)), patch.object(build.platform, "machine", return_value="x86_64"), patch.dict(build.os.environ, {"GITHUB_OUTPUT": str(directory / "outputs")}):
                 build.run_stage(root, workspace, "source", tag, selected)
                 outputs = dict(line.split("=", 1) for line in (directory / "outputs").read_text().splitlines())
                 self.assertEqual(outputs, {"tag": tag, "pnpm": build.PNPM, "platforms": "darwin-arm64"})
                 self.assertTrue(all(path.read_text().startswith("previous ") for path in (root / "dist/build/linux-amd64").iterdir()))
+                (workspace / "installer-gocache").mkdir()
+                (workspace / "installer-gocache/marker").write_text("cached")
                 artifacts = build.run_stage(root, workspace, "resume", tag, selected)
+            self.assertFalse((workspace / "installer-gocache").exists())
             self.assertEqual([item.read_bytes() for item in artifacts], [b"built output"] * 2)
             expected = {
                 f"darwin-arm64/sub2api-plugins{'-installer' if installer else ''}-{TAG}-darwin-arm64"
@@ -282,6 +287,9 @@ class BuildTests(unittest.TestCase):
                     native.write_text(native.read_text().replace('record(t, "alpha:native-first")', 't.Fatal("native fixture failure")'))
                 workspace = directory / "workspace"
                 workspace.mkdir()
+                if failure not in ("release", "source", "patch"):
+                    (workspace / "installer-gocache").mkdir()
+                    (workspace / "installer-gocache/marker").write_text("cached")
                 calls = []
                 with tempfile.TemporaryFile(mode="w+") as output:
                     try:
@@ -302,6 +310,8 @@ class BuildTests(unittest.TestCase):
                             self.assertFalse(any(call[0] == "node" for call in calls))
                         if failure == "vue":
                             self.assertEqual(list((workspace / "source/frontend/src").iterdir()), [])
+                        if failure not in ("release", "source", "patch"):
+                            self.assertFalse((workspace / "installer-gocache").exists())
                         for name in (build.artifact_name("linux", "amd64", TAG), build.artifact_name("linux", "amd64", TAG, installer=True)):
                             self.assertEqual((root / "dist/build/linux-amd64" / name).read_text(), "previous " + name)
                     except Exception:
