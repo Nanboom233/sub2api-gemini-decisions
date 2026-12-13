@@ -254,18 +254,29 @@ func TestGeminiDecisionsSystemOneRouteDispatchesOnEffectivePlatform(t *testing.T
 			body:     decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneNativeMessage},
 		{name: "composite with only an empty Gemini mapping uses the TypeSafe detector", platform: service.PlatformComposite,
 			resolver: decisionsCompositeResolver([]service.Account{gemini(empty)}), body: decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneNativeMessage},
-		{name: "mixed composite with an exact Gemini claim bridges", platform: service.PlatformComposite,
-			resolver: decisionsCompositeResolver([]service.Account{typesafe(empty), gemini(map[string]any{"model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}})}),
+		{name: "composite with only a wildcard Gemini claim stays TypeSafe", platform: service.PlatformComposite,
+			resolver: decisionsCompositeResolver([]service.Account{gemini(map[string]any{"model_mapping": map[string]any{"*": "gemini-decision-1"}})}),
+			body:     decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneNativeMessage},
+		{name: "composite with only an exact Gemini claim bridges", platform: service.PlatformComposite,
+			resolver: decisionsCompositeResolver([]service.Account{gemini(map[string]any{"model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}})}),
 			body:     decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneBridgeMessage},
+		{name: "mixed composite with an eligible TypeSafe account stays TypeSafe", platform: service.PlatformComposite,
+			resolver: decisionsCompositeResolver([]service.Account{typesafe(empty), gemini(map[string]any{"model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}})}),
+			body:     decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneNativeMessage},
 		{name: "ambiguous exact claim on both platforms stays TypeSafe", platform: service.PlatformComposite,
 			resolver: decisionsCompositeResolver([]service.Account{
 				typesafe(map[string]any{"model_mapping": map[string]any{"jev-latest": "jev-1.13.0"}}),
 				gemini(map[string]any{"model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}}),
 			}), body: decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneNativeMessage},
+		{name: "mixed composite with an explicit route bridges", platform: service.PlatformComposite,
+			resolver: decisionsCompositeResolver([]service.Account{typesafe(empty), gemini(empty)}, anyRoute), body: decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneBridgeMessage},
 		{name: "composite any route bridges", platform: service.PlatformComposite,
 			resolver: decisionsCompositeResolver(nil, anyRoute), body: decisionsSystemOneDispatchProbe, wantMessage: decisionsSystemOneBridgeMessage},
 		{name: "composite gemini model detection bridges", platform: service.PlatformComposite,
 			resolver: decisionsCompositeResolver(nil), body: `{"model":"gemini-decision-1","state":"sample","questions":{},"assets":[]}`, wantMessage: decisionsSystemOneBridgeMessage},
+		{name: "mixed composite with a wildcard Gemini mapping bridges detected gemini-decision-1", platform: service.PlatformComposite,
+			resolver: decisionsCompositeResolver([]service.Account{typesafe(empty), gemini(map[string]any{"model_mapping": map[string]any{"*": "gemini-decision-1"}})}),
+			body:     `{"model":"gemini-decision-1","state":"sample","questions":{},"assets":[]}`, wantMessage: decisionsSystemOneBridgeMessage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := &service.Group{ID: 7, Platform: tc.platform, Status: service.StatusActive, Hydrated: true}
@@ -453,4 +464,178 @@ func TestGeminiDecisionsSystemOneRouteBridgesEndToEnd(t *testing.T) {
 	require.Equal(t, "/v1beta/decisions", *log.UpstreamEndpoint)
 	require.Equal(t, "gemini-decision-1", log.Model)
 	require.Equal(t, "jev-latest", log.RequestedModel)
+}
+
+type decisionsCompositeAccounts struct {
+	service.AccountRepository
+	accounts []service.Account
+}
+
+func (r decisionsCompositeAccounts) ListSchedulableByGroupIDAndPlatforms(_ context.Context, _ int64, platforms []string) ([]service.Account, error) {
+	allowed := make(map[string]struct{}, len(platforms))
+	for _, platform := range platforms {
+		allowed[platform] = struct{}{}
+	}
+	var out []service.Account
+	for _, account := range r.accounts {
+		if _, ok := allowed[account.Platform]; ok {
+			out = append(out, account)
+		}
+	}
+	return out, nil
+}
+
+func (r decisionsCompositeAccounts) ListSchedulableByGroupIDAndPlatform(ctx context.Context, groupID int64, platform string) ([]service.Account, error) {
+	return r.ListSchedulableByGroupIDAndPlatforms(ctx, groupID, []string{platform})
+}
+
+func (r decisionsCompositeAccounts) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	return r.ListSchedulableByGroupIDAndPlatforms(ctx, 0, []string{platform})
+}
+
+func (r decisionsCompositeAccounts) ListModelAvailabilityCandidates(context.Context, *int64, []string, bool) ([]service.Account, error) {
+	return r.accounts, nil
+}
+
+func (r decisionsCompositeAccounts) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for _, account := range r.accounts {
+		if account.ID == id {
+			clone := account
+			return &clone, nil
+		}
+	}
+	return nil, service.ErrAccountNotFound
+}
+
+func TestGeminiDecisionsSystemOneCompositeValidBodyRouting(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const validBody = `{"model":"jev-latest","state":"sample","questions":{"q":{"type":"noul","instructions":"Evaluate"}}}`
+	anyRoute := service.CompositeModelRoute{
+		ID: 1, GroupID: 7, PublicModel: "jev-latest", MatchType: service.CompositeRouteMatchExact,
+		TargetPlatform: service.PlatformGemini, UpstreamModel: "gemini-decision-1",
+		Endpoint: service.CompositeRouteEndpointAny, Enabled: true,
+	}
+
+	for _, tc := range []struct {
+		name       string
+		accounts   func(baseURL string) []service.Account
+		routes     []service.CompositeModelRoute
+		wantStatus int
+		wantPath   string
+	}{
+		{
+			name: "mixed composite with empty TypeSafe and exact Gemini stays TypeSafe without 404",
+			accounts: func(baseURL string) []service.Account {
+				return []service.Account{
+					{ID: 901, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 901, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-typesafe-key", "base_url": baseURL}},
+					{ID: 902, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 902, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-gemini-key", "base_url": baseURL, "model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}}},
+				}
+			},
+			wantStatus: http.StatusOK,
+			wantPath:   "/v1/systemone",
+		},
+		{
+			name: "ambiguous exact claim on both TypeSafe and Gemini stays TypeSafe without 404",
+			accounts: func(baseURL string) []service.Account {
+				return []service.Account{
+					{ID: 901, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 901, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-typesafe-key", "base_url": baseURL, "model_mapping": map[string]any{"jev-latest": "jev-latest"}}},
+					{ID: 902, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 902, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-gemini-key", "base_url": baseURL, "model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}}},
+				}
+			},
+			wantStatus: http.StatusOK,
+			wantPath:   "/v1/systemone",
+		},
+		{
+			name: "solo wildcard Gemini does not hijack System One",
+			accounts: func(baseURL string) []service.Account {
+				return []service.Account{
+					{ID: 902, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 902, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-gemini-key", "base_url": baseURL, "model_mapping": map[string]any{"*": "gemini-decision-1"}}},
+				}
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantPath:   "",
+		},
+		{
+			name: "solo exact Gemini without TypeSafe bridges to Decisions",
+			accounts: func(baseURL string) []service.Account {
+				return []service.Account{
+					{ID: 902, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 902, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-gemini-key", "base_url": baseURL, "model_mapping": map[string]any{"jev-latest": "gemini-decision-1"}}},
+				}
+			},
+			wantStatus: http.StatusOK,
+			wantPath:   "/v1beta/decisions",
+		},
+		{
+			name: "mixed composite with explicit route bridges to Decisions",
+			accounts: func(baseURL string) []service.Account {
+				return []service.Account{
+					{ID: 901, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 901, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-typesafe-key", "base_url": baseURL}},
+					{ID: 902, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 5, Priority: 1,
+						AccountGroups: []service.AccountGroup{{AccountID: 902, GroupID: 7}},
+						Credentials:   map[string]any{"api_key": "synthetic-gemini-key", "base_url": baseURL}},
+				}
+			},
+			routes:     []service.CompositeModelRoute{anyRoute},
+			wantStatus: http.StatusOK,
+			wantPath:   "/v1beta/decisions",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hitPath string
+			upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hitPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1beta/decisions" {
+					_, _ = w.Write([]byte(`{"answers":{"q":{"type":"noul","noul":0.9}},"usage":{"total_input_tokens":10,"total_cached_tokens":0,"total_output_tokens":0}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"model":"jev-latest","answers":{"q":{"type":"noul","noul":0.9}},"usage":{"input_tokens":10,"output_tokens":0}}`))
+			}))
+			t.Cleanup(upstreamServer.Close)
+
+			group := &service.Group{ID: 7, Platform: service.PlatformComposite, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1}
+			keys, cfg, key := decisionsRouteAuth(group)
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Default.RateMultiplier = 1
+			accounts := decisionsCompositeAccounts{accounts: tc.accounts(upstreamServer.URL)}
+			resolver := service.NewCompositeRouteResolver(compositeRouteRepoStub{routes: tc.routes})
+			billingCache := service.NewBillingCacheService(nil, &decisionsBridgeUsers{balance: 500}, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billingCache.Stop)
+			upstream := &decisionsBridgeHTTPUpstream{client: upstreamServer.Client()}
+			compat := service.NewGeminiMessagesCompatService(accounts, nil, nil, nil, nil, nil, upstream, nil, cfg)
+			gateway := service.NewGatewayService(accounts, &keyBillingRouteGroupRepo{group: group}, &compatibleImagesUsage{}, nil, &decisionsBridgeUsers{balance: 500},
+				nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, &service.BillingCacheService{},
+				nil, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, resolver, nil, nil)
+			gatewayHandler := handler.NewGatewayHandler(gateway, nil, compat, nil, nil, service.NewConcurrencyService(decisionsBridgeSlots{}),
+				billingCache, nil, nil, nil, nil, nil, nil, cfg, nil)
+			router := gin.New()
+			RegisterGatewayRoutes(router, &handler.Handlers{
+				Gateway: gatewayHandler, OpenAIGateway: &handler.OpenAIGatewayHandler{},
+				AsyncImage: handler.NewAsyncImageHandler(nil, nil),
+			}, servermiddleware.NewAPIKeyAuthMiddleware(keys, nil, cfg), keys, nil, nil, nil, resolver, cfg)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/systemone", strings.NewReader(validBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+key)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			require.Equal(t, tc.wantPath, hitPath)
+		})
+	}
 }

@@ -1,5 +1,5 @@
 diff --git a/backend/internal/handler/endpoint.go b/backend/internal/handler/endpoint.go
-index 11ddc06..a7fc166 100644
+index 07c049a..b60d574 100644
 --- a/backend/internal/handler/endpoint.go
 +++ b/backend/internal/handler/endpoint.go
 @@ -33,6 +33,10 @@ const (
@@ -903,7 +903,7 @@ index 0000000..54853db
 +	return json.Marshal(answer)
 +}
 diff --git a/backend/internal/securityaudit/prompt_snapshot.go b/backend/internal/securityaudit/prompt_snapshot.go
-index 407f323..c071d35 100644
+index a3c3e4a..0db514c 100644
 --- a/backend/internal/securityaudit/prompt_snapshot.go
 +++ b/backend/internal/securityaudit/prompt_snapshot.go
 @@ -9,6 +9,8 @@ import (
@@ -925,11 +925,19 @@ index 407f323..c071d35 100644
  		return extractChatLikeSegments(root)
  	case "anthropic_messages", "claude_messages", "messages":
 diff --git a/backend/internal/server/routes/gateway.go b/backend/internal/server/routes/gateway.go
-index 375d363..417538b 100644
+index 48e4b1a..6202afd 100644
 --- a/backend/internal/server/routes/gateway.go
 +++ b/backend/internal/server/routes/gateway.go
-@@ -217,7 +217,13 @@ func RegisterGatewayRoutes(
- 			h.Gateway.Messages(c)
+@@ -3,6 +3,7 @@ package routes
+ import (
+ 	"fmt"
+ 	"net/http"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
+@@ -217,7 +218,13 @@ func RegisterGatewayRoutes(
+ 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Messages, h.Gateway.Messages)
  		})
  		// System One carries only JSON text; groupBodyLimit applies the text body limit.
 -		gateway.POST("/systemone", h.Gateway.SystemOne)
@@ -943,7 +951,7 @@ index 375d363..417538b 100644
  		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
  		// locally, and Anthropic-compatible platforms retain their existing path.
  		gateway.POST("/messages/count_tokens", countTokensHandler)
-@@ -366,6 +372,7 @@ func RegisterGatewayRoutes(
+@@ -355,6 +362,7 @@ func RegisterGatewayRoutes(
  	gemini.Use(compositeGeminiTarget)
  	gemini.Use(requireGroupGoogle)
  	{
@@ -951,7 +959,22 @@ index 375d363..417538b 100644
  		gemini.GET("/models", h.Gateway.GeminiV1BetaListModels)
  		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
  		// Gin treats ":" as a param marker, but Gemini uses "{model}:{action}" in the same segment.
-@@ -634,6 +641,18 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
+@@ -739,6 +747,14 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
+ 					return
+ 				}
+ 			}
++			if routePath == handler.EndpointSystemOne {
++				var ok bool
++				if decision, ok = narrowCompositeDecisionForSystemOne(decision); !ok {
++					requestmodel.ResetRequestBody(c.Request, body)
++					c.Next()
++					return
++				}
++			}
+ 			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
+ 			if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
+ 				if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
+@@ -759,6 +775,18 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
  		apiKey, ok := middleware.GetAPIKeyFromContext(c)
  		if ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
  			model := compositeGeminiModelFromParams(c)
@@ -970,8 +993,37 @@ index 375d363..417538b 100644
  			if model != "" {
  				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
  				if err != nil {
+@@ -819,6 +847,28 @@ func narrowCompositeDecisionForGeminiEndpoint(decision service.CompositeRouteDec
+ 	return decision, true
+ }
+ 
++// narrowCompositeDecisionForSystemOne keeps System One on a single platform and rejects wildcard Gemini claims.
++func narrowCompositeDecisionForSystemOne(decision service.CompositeRouteDecision) (service.CompositeRouteDecision, bool) {
++	switch decision.Source {
++	case service.CompositeRouteSourceAccount:
++		if decision.RequiredClaimStrength == service.CompositeClaimWildcard && decision.TargetPlatform == service.PlatformGemini {
++			if platform, ok := service.DetectModelPlatform(decision.PublicModel); !ok || platform != service.PlatformGemini {
++				return service.CompositeRouteDecision{}, false
++			}
++		}
++	case service.CompositeRouteSourceAccountPool:
++		if slices.Contains(decision.CandidatePlatforms, service.PlatformTypeSafe) {
++			decision.Source = service.CompositeRouteSourceAccount
++			decision.TargetPlatform = service.PlatformTypeSafe
++			decision.CandidatePlatforms = nil
++			if strings.TrimSpace(decision.UpstreamModel) == "" {
++				decision.UpstreamModel = decision.PublicModel
++			}
++		}
++	}
++	return decision, true
++}
++
+ // grokCustomVoiceEndpoint derives the upstream Voice endpoint for the
+ // /custom-voices/:voice_id[/audio] routes.
+ //
 diff --git a/backend/internal/server/routes/prompt_audit_route_coverage_test.go b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-index 64b33d9..9c5afb8 100644
+index 5912b09..b7dc1ad 100644
 --- a/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 +++ b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 @@ -29,7 +29,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
@@ -992,10 +1044,10 @@ index 64b33d9..9c5afb8 100644
  		"/web_search":               {"gateway_web_search.go"},
  		"/x_search":                 {"gateway_web_search.go"},
 diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
-index bd50b1e..97422bf 100644
+index 3ccf2b6..75a8121 100644
 --- a/backend/internal/service/billing_service.go
 +++ b/backend/internal/service/billing_service.go
-@@ -790,6 +790,12 @@ func (s *BillingService) initFallbackPricing() {
+@@ -793,6 +793,12 @@ func (s *BillingService) initFallbackPricing() {
  		SupportsCacheBreakdown: false,
  	}
  
@@ -1008,14 +1060,14 @@ index bd50b1e..97422bf 100644
  	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
  	s.fallbackPrices["jev-latest"] = &ModelPricing{
  		InputPricePerToken:  0.042 / 1_000_000,
-@@ -1152,6 +1158,9 @@ func (s *BillingService) initFallbackPricing() {
+@@ -1224,6 +1230,9 @@ func (s *BillingService) initFallbackPricing() {
  // getFallbackPricing 根据模型系列获取回退价格
  func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
  	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
 +	if modelLower == "gemini-decision-1" {
 +		return s.fallbackPrices["gemini-decision-1"]
 +	}
- 	if modelLower == "gpt-image-2.6-flare" || modelLower == "gpt-image-2.6-sunburst" {
+ 	if isGPTImage26Model(modelLower) {
  		p := openAIGPTImage25FallbackPricing
  		return &ModelPricing{
 diff --git a/backend/internal/service/content_moderation_input.go b/backend/internal/service/content_moderation_input.go
@@ -1052,10 +1104,10 @@ index acee42f..85858dc 100644
  		collector.collectLastAnthropicUserMessage(gjson.GetBytes(body, "messages"), &parts, imagesPtr)
  	case ContentModerationProtocolOpenAIChat:
 diff --git a/backend/internal/service/gateway_forward.go b/backend/internal/service/gateway_forward.go
-index 17ce62f..0b26b4b 100644
+index c1b5e2b..0f2c0c7 100644
 --- a/backend/internal/service/gateway_forward.go
 +++ b/backend/internal/service/gateway_forward.go
-@@ -987,6 +987,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
+@@ -1006,6 +1006,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
  	}
  	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
  	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
@@ -1066,8 +1118,8 @@ index 17ce62f..0b26b4b 100644
  	if billingModel == "" {
  		return false
  	}
-@@ -1019,6 +1023,9 @@ func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context,
- 		return false
+@@ -1044,6 +1048,9 @@ func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context,
+ 		}
  	}
  	upstreamModel := resolveAccountUpstreamModel(account, requestedModel)
 +	if bridge, ok := decisionsBridgeRestrictionFromContext(ctx); ok {
