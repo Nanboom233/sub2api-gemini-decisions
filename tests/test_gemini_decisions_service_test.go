@@ -48,10 +48,12 @@ func (decisionsErrorReader) Read([]byte) (int, error) {
 
 type decisionsPolicyRepo struct {
 	AccountRepository
-	account    *Account
-	tempCalls  int
-	modelCalls int
-	errorCalls int
+	account       *Account
+	tempCalls     int
+	modelCalls    int
+	errorCalls    int
+	rateCalls     int
+	rateLimitedAt time.Time
 }
 
 func (r *decisionsPolicyRepo) GetByID(context.Context, int64) (*Account, error) {
@@ -73,7 +75,9 @@ func (r *decisionsPolicyRepo) SetError(context.Context, int64, string) error {
 	return nil
 }
 
-func (r *decisionsPolicyRepo) SetRateLimited(context.Context, int64, time.Time) error {
+func (r *decisionsPolicyRepo) SetRateLimited(_ context.Context, _ int64, resetAt time.Time) error {
+	r.rateCalls++
+	r.rateLimitedAt = resetAt
 	return nil
 }
 
@@ -493,4 +497,112 @@ func TestGeminiDecisionsNativeForwardKeepsTheAccountMappingTarget(t *testing.T) 
 	require.NoError(t, err)
 	require.JSONEq(t, `{"model":"jev-latest","input":"x"}`, string(sent))
 	require.Equal(t, "jev-latest", result.UpstreamModel)
+}
+
+func TestGeminiDecisionsSubsecond429Policy(t *testing.T) {
+	const (
+		subsecondBody  = `{"error":{"code":429,"message":"Resource exhausted. Please retry in 420.5ms."}}`
+		structuredBody = `{"error":{"code":429,"message":"Resource exhausted. Please retry in 420.5ms.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"30s"}]}}`
+		dailyBody      = `{"error":{"code":429,"message":"You exceeded your current quota, requests per day limit. Please retry in 420.5ms."}}`
+		zeroBody       = `{"error":{"code":429,"message":"Resource exhausted. Please retry in 0ms."}}`
+		invalidBody    = `{"error":{"code":429,"message":"Resource exhausted without retry hint."}}`
+	)
+
+	for _, tc := range []struct {
+		name, body  string
+		relay       bool
+		fallback    bool
+		credentials map[string]any
+		want        string
+	}{
+		{name: "official", body: subsecondBody, want: "subsecond"},
+		{name: "structured", body: structuredBody, want: "structured"},
+		{name: "daily", body: dailyBody, want: "daily"},
+		{name: "zero disabled", body: zeroBody},
+		{name: "invalid disabled", body: invalidBody},
+		{name: "zero fallback", body: zeroBody, fallback: true, want: "fallback"},
+		{name: "invalid fallback", body: invalidBody, fallback: true, want: "fallback"},
+		{name: "relay", body: subsecondBody, relay: true},
+		{name: "pool", body: subsecondBody, credentials: map[string]any{"pool_mode": true}},
+		{name: "pool match", body: subsecondBody, want: "subsecond", credentials: map[string]any{
+			"pool_mode": true, "custom_error_codes_enabled": true, "custom_error_codes": []any{float64(429)},
+		}},
+		{name: "custom mismatch", body: subsecondBody, fallback: true, credentials: map[string]any{
+			"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(500)},
+		}},
+		{name: "temporary rule", body: subsecondBody, want: "temporary", credentials: map[string]any{
+			"temp_unschedulable_enabled": true,
+			"temp_unschedulable_rules": []any{map[string]any{
+				"error_code": float64(429), "keywords": []any{"Resource exhausted"},
+				"duration_minutes": float64(10), "scope": "account",
+			}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			svc, account, c, rec := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			if !tc.relay {
+				delete(account.Credentials, "base_url")
+			}
+			for key, value := range tc.credentials {
+				account.Credentials[key] = value
+			}
+			settings := newMockSettingRepo()
+			settings.data[SettingKeyRateLimit429CooldownSettings] = `{"enabled":false,"cooldown_seconds":7}`
+			if tc.fallback {
+				settings.data[SettingKeyRateLimit429CooldownSettings] = `{"enabled":true,"cooldown_seconds":7}`
+			}
+			svc.rateLimitService.SetSettingService(NewSettingService(settings, svc.cfg))
+			before := time.Now()
+			_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, 1, calls)
+			require.False(t, c.Writer.Written())
+			require.Zero(t, rec.Body.Len())
+			repo := svc.accountRepo.(*decisionsPolicyRepo)
+			if tc.want == "" || tc.want == "temporary" {
+				require.Zero(t, repo.rateCalls)
+				if tc.want == "temporary" {
+					require.Equal(t, 1, repo.tempCalls)
+				}
+				return
+			}
+			require.Equal(t, 1, repo.rateCalls)
+			switch tc.want {
+			case "subsecond":
+				require.Zero(t, repo.rateLimitedAt.Nanosecond())
+				require.False(t, repo.rateLimitedAt.Before(before.Add(420*time.Millisecond)))
+				require.LessOrEqual(t, repo.rateLimitedAt.Unix(), time.Now().Add(2*time.Second).Unix())
+				value, _ := c.Get(OpsUpstreamErrorsKey)
+				events := value.([]*OpsUpstreamErrorEvent)
+				require.Len(t, events, 1)
+				require.Equal(t, "failover", events[0].Kind)
+			case "structured":
+				require.GreaterOrEqual(t, repo.rateLimitedAt.Unix(), before.Add(29*time.Second).Unix())
+			case "daily":
+				require.WithinDuration(t, geminiDailyResetTime(before), repo.rateLimitedAt, 2*time.Second)
+			case "fallback":
+				require.GreaterOrEqual(t, repo.rateLimitedAt.Unix(), before.Add(6*time.Second).Unix())
+			}
+		})
+	}
+}
+
+func TestGeminiDecisionsCanceledBeforeDispatch(t *testing.T) {
+	svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+		t.Fatal("A canceled request reached the upstream")
+		return nil, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx, drain := WithNonStreamDisconnectDrain(ctx, time.Minute)
+	defer drain.Stop()
+	cancel()
+	result, err := svc.ForwardDecisions(ctx, c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
+	require.False(t, c.Writer.Written())
 }

@@ -1,8 +1,8 @@
 diff --git a/backend/internal/handler/endpoint.go b/backend/internal/handler/endpoint.go
-index 07c049a..b60d574 100644
+index 0bf5209..8129967 100644
 --- a/backend/internal/handler/endpoint.go
 +++ b/backend/internal/handler/endpoint.go
-@@ -33,6 +33,10 @@ const (
+@@ -34,6 +34,10 @@ const (
  	EndpointSeedanceTasks        = "/api/v3/contents/generations/tasks"
  	EndpointGeminiModels         = "/v1beta/models"
  	EndpointGeminiCachedContents = "/v1beta/cachedContents"
@@ -13,7 +13,7 @@ index 07c049a..b60d574 100644
  )
  
  const EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
-@@ -234,6 +238,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
+@@ -247,6 +251,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
  		return EndpointSystemOne
  
  	case service.PlatformGemini:
@@ -25,10 +25,10 @@ index 07c049a..b60d574 100644
  		}
 diff --git a/backend/internal/handler/gemini_decisions_handler.go b/backend/internal/handler/gemini_decisions_handler.go
 new file mode 100644
-index 0000000..0f2ddef
+index 0000000..a1039b9
 --- /dev/null
 +++ b/backend/internal/handler/gemini_decisions_handler.go
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,442 @@
 +package handler
 +
 +import (
@@ -113,7 +113,7 @@ index 0000000..0f2ddef
 +	if resolved, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context()); ok && strings.TrimSpace(resolved) != "" {
 +		baseModel = strings.TrimPrefix(strings.TrimSpace(resolved), "models/")
 +	}
-+	h.serveDecisions(c, apiKey, subject, decisionsRequest{
++	h.serveDecisions(c, reqLog, apiKey, subject, decisionsRequest{
 +		clientBody: body, wireBody: body, clientModel: model, baseModel: baseModel, wireModel: bodyModel,
 +	})
 +}
@@ -163,7 +163,7 @@ index 0000000..0f2ddef
 +	setOpsRequestContext(c, auditModel, false)
 +	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
 +	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
-+	h.serveDecisions(c, apiKey, subject, decisionsRequest{
++	h.serveDecisions(c, reqLog, apiKey, subject, decisionsRequest{
 +		clientBody: body, wireBody: wireBody, clientModel: clientModel, baseModel: baseModel, wireModel: baseModel,
 +		systemOne: true, questionTypes: questionTypes,
 +	})
@@ -174,7 +174,7 @@ index 0000000..0f2ddef
 +// System One error envelope and the response projection. Billing and the
 +// inflight estimate use the effective model. Account selection uses the public
 +// ownership key of an account-owned Composite route.
-+func (h *GatewayHandler) serveDecisions(c *gin.Context, apiKey *service.APIKey, subject middleware.AuthSubject, req decisionsRequest) {
++func (h *GatewayHandler) serveDecisions(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware.AuthSubject, req decisionsRequest) {
 +	pricingCtx, pricingAt := service.WithGatewayTokenRequestPricing(c.Request.Context())
 +	c.Request = c.Request.WithContext(pricingCtx)
 +	effectiveModel := req.baseModel
@@ -197,6 +197,9 @@ index 0000000..0f2ddef
 +	}
 +	subscription, _ := middleware.GetSubscriptionFromContext(c)
 +
++	slotCtx, nonStreamDrain, cleanupDrain := h.prepareNonStreamDisconnectDrain(c, reqLog, false)
++	defer cleanupDrain()
++
 +	streamStarted := false
 +	userRelease, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, false, &streamStarted)
 +	if err != nil {
@@ -208,7 +211,7 @@ index 0000000..0f2ddef
 +		return
 +	}
 +	// 在请求结束或 Context 取消时确保释放槽位，避免客户端断开造成泄漏。
-+	userRelease = wrapReleaseOnDone(c.Request.Context(), userRelease)
++	userRelease = wrapReleaseOnDone(slotCtx, userRelease)
 +	if userRelease != nil {
 +		defer userRelease()
 +	}
@@ -302,7 +305,7 @@ index 0000000..0f2ddef
 +			continue
 +		}
 +		account = latest
-+		accountRelease = wrapReleaseOnDone(c.Request.Context(), accountRelease)
++		accountRelease = wrapReleaseOnDone(slotCtx, accountRelease)
 +		if !service.IsGeminiDecisionsAccount(account) {
 +			if accountRelease != nil {
 +				accountRelease()
@@ -313,7 +316,18 @@ index 0000000..0f2ddef
 +		setOpsSelectedAccount(c, account.ID, account.Platform)
 +
 +		forwardStart := time.Now()
++		if failoverClientGone(c) {
++			if accountRelease != nil {
++				accountRelease()
++			}
++			return
++		}
 +		result, forwardErr := h.geminiCompatService.ForwardDecisions(c.Request.Context(), c, account, effectiveModel, req.wireModel, req.wireBody)
++		var forwarded *service.ForwardResult
++		if result != nil {
++			forwarded = &result.ForwardResult
++		}
++		nonStreamDrain.noteForward(account, forwarded, forwardErr)
 +		if accountRelease != nil {
 +			accountRelease()
 +		}
@@ -355,6 +369,7 @@ index 0000000..0f2ddef
 +
 +		// Copy billing metadata only. The task must not retain the response body.
 +		forwardResult := result.ForwardResult
++		logNonStreamDisconnectBilling(c, reqLog, nonStreamDrain, account, &forwardResult)
 +		userAgent := c.GetHeader("User-Agent")
 +		clientIP := ip.GetClientIP(c)
 +		inboundEndpoint := GetInboundEndpoint(c)
@@ -396,6 +411,9 @@ index 0000000..0f2ddef
 +			h.writeSystemOneDecisions(c, req, account, result)
 +			return
 +		}
++		if failoverClientGone(c) {
++			return
++		}
 +		c.Data(result.StatusCode, "application/json", result.Body)
 +		return
 +	}
@@ -434,12 +452,21 @@ index 0000000..0f2ddef
 +		result.Usage.InputTokens+result.Usage.CacheReadInputTokens, result.Usage.OutputTokens)
 +	if errors.Is(err, geminidecisions.ErrDecisionsPromptBlocked) {
 +		service.MarkOpsRequestScopedError(c, "invalid_request_error")
++		if failoverClientGone(c) {
++			return
++		}
 +		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Decisions request was blocked by safety policy")
 +		return
 +	}
 +	if err != nil {
 +		service.RecordDecisionsResponseError(c, account, result.StatusCode, result.RequestID, "Cannot translate Decisions response")
++		if failoverClientGone(c) {
++			return
++		}
 +		h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Decisions response could not be represented in System One format")
++		return
++	}
++	if failoverClientGone(c) {
 +		return
 +	}
 +	c.Data(result.StatusCode, "application/json", translated)
@@ -925,18 +952,18 @@ index a3c3e4a..0db514c 100644
  		return extractChatLikeSegments(root)
  	case "anthropic_messages", "claude_messages", "messages":
 diff --git a/backend/internal/server/routes/gateway.go b/backend/internal/server/routes/gateway.go
-index 48e4b1a..6202afd 100644
+index 03dc752..82c60e5 100644
 --- a/backend/internal/server/routes/gateway.go
 +++ b/backend/internal/server/routes/gateway.go
-@@ -3,6 +3,7 @@ package routes
- import (
+@@ -4,6 +4,7 @@ import (
+ 	"context"
  	"fmt"
  	"net/http"
 +	"slices"
  	"strings"
  
  	"github.com/Wei-Shaw/sub2api/internal/config"
-@@ -217,7 +218,13 @@ func RegisterGatewayRoutes(
+@@ -223,7 +224,13 @@ func RegisterGatewayRoutes(
  			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Messages, h.Gateway.Messages)
  		})
  		// System One carries only JSON text; groupBodyLimit applies the text body limit.
@@ -951,7 +978,7 @@ index 48e4b1a..6202afd 100644
  		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
  		// locally, and Anthropic-compatible platforms retain their existing path.
  		gateway.POST("/messages/count_tokens", countTokensHandler)
-@@ -355,6 +362,7 @@ func RegisterGatewayRoutes(
+@@ -363,6 +370,7 @@ func RegisterGatewayRoutes(
  	gemini.Use(compositeGeminiTarget)
  	gemini.Use(requireGroupGoogle)
  	{
@@ -959,7 +986,7 @@ index 48e4b1a..6202afd 100644
  		gemini.GET("/models", h.Gateway.GeminiV1BetaListModels)
  		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
  		// Gin treats ":" as a param marker, but Gemini uses "{model}:{action}" in the same segment.
-@@ -739,6 +747,14 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
+@@ -764,6 +772,14 @@ func compositeTargetPlatformMiddleware(
  					return
  				}
  			}
@@ -974,7 +1001,7 @@ index 48e4b1a..6202afd 100644
  			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
  			if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
  				if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
-@@ -759,6 +775,18 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
+@@ -793,6 +809,18 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
  		apiKey, ok := middleware.GetAPIKeyFromContext(c)
  		if ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
  			model := compositeGeminiModelFromParams(c)
@@ -993,7 +1020,7 @@ index 48e4b1a..6202afd 100644
  			if model != "" {
  				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
  				if err != nil {
-@@ -819,6 +847,28 @@ func narrowCompositeDecisionForGeminiEndpoint(decision service.CompositeRouteDec
+@@ -853,6 +881,28 @@ func narrowCompositeDecisionForGeminiEndpoint(decision service.CompositeRouteDec
  	return decision, true
  }
  
@@ -1023,7 +1050,7 @@ index 48e4b1a..6202afd 100644
  // /custom-voices/:voice_id[/audio] routes.
  //
 diff --git a/backend/internal/server/routes/prompt_audit_route_coverage_test.go b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-index 5912b09..b7dc1ad 100644
+index 34ab695..d4f55c7 100644
 --- a/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 +++ b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 @@ -29,7 +29,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
@@ -1130,10 +1157,10 @@ index c1b5e2b..0f2c0c7 100644
  	}
 diff --git a/backend/internal/service/gemini_decisions_service.go b/backend/internal/service/gemini_decisions_service.go
 new file mode 100644
-index 0000000..c716426
+index 0000000..392c1da
 --- /dev/null
 +++ b/backend/internal/service/gemini_decisions_service.go
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,292 @@
 +package service
 +
 +import (
@@ -1243,13 +1270,21 @@ index 0000000..c716426
 +	if account.ProxyID != nil && account.Proxy != nil {
 +		proxyURL = account.Proxy.URL()
 +	}
-+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(body))
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	upstreamCtx, cancelUpstream := detachStreamUpstreamContext(ctx, false)
++	defer cancelUpstream()
++	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, upstreamURL, bytes.NewReader(body))
 +	if err != nil {
 +		return nil, err
 +	}
 +	req.Header.Set("Content-Type", "application/json")
 +	req.Header.Set("x-goog-api-key", apiKey)
 +	account.ApplyHeaderOverrides(ctx, req.Header)
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
 +	resp, responseErr := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 +	accepted := resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
 +	if responseErr != nil && !accepted {
@@ -1304,6 +1339,7 @@ index 0000000..c716426
 +		_ = resp.Body.Close()
 +	}
 +	if err := ctx.Err(); err != nil {
++		setOpsUpstreamError(c, resp.StatusCode, "", "")
 +		return nil, err
 +	}
 +	upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
@@ -1417,3 +1453,20 @@ index 0000000..c716426
 +		return bridge.effectiveModel
 +	}
 +}
+diff --git a/backend/internal/service/ratelimit_service.go b/backend/internal/service/ratelimit_service.go
+index c7fa4bb..22512ac 100644
+--- a/backend/internal/service/ratelimit_service.go
++++ b/backend/internal/service/ratelimit_service.go
+@@ -1339,7 +1339,11 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
+ 			}
+ 		case PlatformGemini, PlatformAntigravity:
+ 			// 尝试解析 Gemini 格式（用于其他平台）
+-			if resetAt := ParseGeminiRateLimitResetTime(responseBody); resetAt != nil {
++			resetAt := ParseGeminiRateLimitResetTime(responseBody)
++			if resetAt == nil && account.Platform == PlatformGemini && account.Type == AccountTypeAPIKey && !account.IsGeminiThirdPartyAPIKey() {
++				resetAt = parseGeminiSubsecondRetryResetTime(responseBody)
++			}
++			if resetAt != nil {
+ 				resetTime := time.Unix(*resetAt, 0)
+ 				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
+ 				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {

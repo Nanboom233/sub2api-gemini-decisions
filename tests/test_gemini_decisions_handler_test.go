@@ -16,11 +16,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -30,18 +32,31 @@ import (
 
 type decisionsHandlerUpstream struct {
 	service.HTTPUpstream
+	mu      sync.Mutex
 	calls   []int64
 	respond func(int64) *http.Response
+	do      func(*http.Request, int64) (*http.Response, error)
 	// inspect observes each forwarded request before the synthetic response.
 	inspect func(*http.Request)
 }
 
 func (u *decisionsHandlerUpstream) Do(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
+	u.mu.Lock()
 	u.calls = append(u.calls, id)
+	u.mu.Unlock()
 	if u.inspect != nil {
 		u.inspect(req)
 	}
+	if u.do != nil {
+		return u.do(req, id)
+	}
 	return u.respond(id), nil
+}
+
+func (u *decisionsHandlerUpstream) callIDs() []int64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]int64(nil), u.calls...)
 }
 
 func newDecisionsHandlerFixture(t *testing.T, ids ...int64) (*cachedBillingEnv, *decisionsHandlerUpstream) {
@@ -349,13 +364,14 @@ func TestGeminiDecisionsHandlerCompositeUsesCanonicalRequestedModel(t *testing.T
 
 type decisionsCancelAfterEOF struct {
 	io.Reader
-	cancel context.CancelFunc
-	closed bool
+	cancel  context.CancelFunc
+	onClose func()
+	closed  bool
 }
 
 func (b *decisionsCancelAfterEOF) Read(p []byte) (int, error) {
 	n, err := b.Reader.Read(p)
-	if err == io.EOF {
+	if err == io.EOF && b.cancel != nil {
 		b.cancel()
 	}
 	return n, err
@@ -363,6 +379,9 @@ func (b *decisionsCancelAfterEOF) Read(p []byte) (int, error) {
 
 func (b *decisionsCancelAfterEOF) Close() error {
 	b.closed = true
+	if b.onClose != nil {
+		b.onClose()
+	}
 	return nil
 }
 
@@ -715,6 +734,8 @@ type decisionsGatewayOptions struct {
 	compositeResolver *service.CompositeRouteResolver
 	channel           *service.ChannelService
 	allowInsecureHTTP bool
+	disconnectTimeout int
+	rateLimitService  *service.RateLimitService
 }
 
 // useDecisionsGateway installs a gateway service with real scheduling. Its
@@ -723,7 +744,9 @@ func useDecisionsGateway(env *cachedBillingEnv, account *service.Account, opts d
 	cfg := &config.Config{}
 	cfg.Default.RateMultiplier = 1
 	cfg.Gateway.Scheduling.LoadBatchEnabled = opts.loadBatch
+	cfg.Gateway.NonStreamClientDisconnectTimeout = opts.disconnectTimeout
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = opts.allowInsecureHTTP
+	env.h.cfg = cfg
 	billing := service.NewBillingService(cfg, nil)
 	pricingResolver := service.NewModelPricingResolver(opts.channel, billing)
 	accounts := opts.accounts
@@ -738,6 +761,15 @@ func useDecisionsGateway(env *cachedBillingEnv, account *service.Account, opts d
 	} else if opts.loadBatch {
 		concurrency = service.NewConcurrencyService(&fakeConcurrencyCache{})
 	}
+	if opts.httpUpstream != nil || opts.rateLimitService != nil || opts.disconnectTimeout > 0 {
+		repo := opts.accountRepo
+		if repo == nil {
+			repo = &cachedBillingAccountRepo{accounts: env.accounts}
+		}
+		if opts.httpUpstream != nil {
+			env.h.geminiCompatService = service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, opts.rateLimitService, opts.httpUpstream, nil, cfg)
+		}
+	}
 	env.h.gatewayService = service.NewGatewayService(opts.accountRepo, &fakeGroupRepo{group: env.group}, env.usage,
 		nil, &cachedBillingUserRepo{balance: 500}, nil, nil, nil, cfg, snapshot, concurrency, billing, nil, &service.BillingCacheService{},
 		nil, opts.httpUpstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, opts.channel, pricingResolver, opts.compositeResolver, nil, nil)
@@ -751,11 +783,47 @@ func useDecisionsResolverBilling(env *cachedBillingEnv, account *service.Account
 
 type decisionsOwnershipAccounts struct {
 	service.AccountRepository
-	accounts []service.Account
+	accounts    []service.Account
+	byID        map[int64]*service.Account
+	policyCalls *atomic.Int32
 }
 
 func (r decisionsOwnershipAccounts) ListModelAvailabilityCandidates(context.Context, *int64, []string, bool) ([]service.Account, error) {
 	return r.accounts, nil
+}
+
+func (r decisionsOwnershipAccounts) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	if r.byID != nil && r.byID[id] != nil {
+		return r.byID[id], nil
+	}
+	return nil, service.ErrAccountNotFound
+}
+
+func (r decisionsOwnershipAccounts) recordPolicy() error {
+	if r.policyCalls != nil {
+		r.policyCalls.Add(1)
+	}
+	return nil
+}
+
+func (r decisionsOwnershipAccounts) SetRateLimited(context.Context, int64, time.Time) error {
+	return r.recordPolicy()
+}
+
+func (r decisionsOwnershipAccounts) SetError(context.Context, int64, string) error {
+	return r.recordPolicy()
+}
+
+func (r decisionsOwnershipAccounts) SetTempUnschedulable(context.Context, int64, time.Time, string) error {
+	return r.recordPolicy()
+}
+
+func (r decisionsOwnershipAccounts) SetOverloaded(context.Context, int64, time.Time) error {
+	return r.recordPolicy()
+}
+
+func (r decisionsOwnershipAccounts) SetModelRateLimit(context.Context, int64, string, time.Time, ...string) error {
+	return r.recordPolicy()
 }
 
 func TestGeminiDecisionsSystemOneBridgeServesAccountOwnedCompositeRoute(t *testing.T) {
@@ -1123,15 +1191,34 @@ func TestGeminiDecisionsSystemOneBridgeBillingFollowsGroupPolicy(t *testing.T) {
 
 type decisionsSlotTracker struct {
 	*fakeConcurrencyCache
-	mu       sync.Mutex
-	acquired map[int64]int
-	released map[int64]int
+	mu           sync.Mutex
+	userAcquired int
+	userReleased int
+	acquired     map[int64]int
+	released     map[int64]int
 }
 
-func (c *decisionsSlotTracker) AcquireAccountSlot(_ context.Context, accountID int64, _ int, _ string) (bool, error) {
+func (c *decisionsSlotTracker) AcquireUserSlot(_ context.Context, _ int64, _ int, _ string) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.userAcquired++
+	return true, nil
+}
+
+func (c *decisionsSlotTracker) ReleaseUserSlot(_ context.Context, _ int64, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userReleased++
+	return nil
+}
+
+func (c *decisionsSlotTracker) AcquireAccountSlot(ctx context.Context, accountID int64, _ int, _ string) (bool, error) {
+	c.mu.Lock()
 	c.acquired[accountID]++
+	c.mu.Unlock()
+	if cancel, ok := ctx.Value(c).(context.CancelFunc); ok {
+		cancel()
+	}
 	return true, nil
 }
 
@@ -1146,6 +1233,12 @@ func (c *decisionsSlotTracker) counts(accountID int64) (acquired, released int) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.acquired[accountID], c.released[accountID]
+}
+
+func (c *decisionsSlotTracker) userCounts() (acquired, released int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.userAcquired, c.userReleased
 }
 
 func TestGeminiDecisionsDeferredModerationGate(t *testing.T) {
@@ -1304,5 +1397,166 @@ func TestGeminiDecisionsDeferredModerationGate(t *testing.T) {
 				require.Equal(t, 1, releasedB)
 			})
 		})
+	}
+}
+
+func TestGeminiDecisionsDisconnectDrain(t *testing.T) {
+	for _, bridge := range []bool{false, true} {
+		path := "/v1beta/decisions"
+		body := `{"model":"gemini-decision-1","input":"sample","questions":{}}`
+		response := `{"answers":{},"usage":{"total_input_tokens":1000000,"total_output_tokens":7}}`
+		if bridge {
+			path, body, response = "/v1/systemone", validSystemOneDecisionsBody, systemOneDecisionsResponse
+		}
+		for _, tc := range []struct {
+			name    string
+			timeout int
+			status  int
+			reply   string
+		}{
+			{"before dispatch", 1800, 0, ""},
+			{"complete", 1800, 200, response},
+			{"prompt block", 1800, 200, `{"prompt_feedback":{"block_reason":"safety"},"answers":{},"usage":{"total_input_tokens":1000000}}`},
+			{"projection error", 1800, 200, `{"answers":{"n":{"type":"noul","noul":1}},"usage":{"total_input_tokens":1000000}}`},
+			{"limited", 1800, 429, `{"error":{"message":"Please retry in 420.5ms."}}`},
+			{"unavailable", 1800, 503, `{"error":{"message":"unavailable"}}`},
+			{"timeout", 1, 200, response},
+			{"disabled", 0, 200, response},
+		} {
+			if !bridge && (tc.name == "prompt block" || tc.name == "projection error") {
+				continue
+			}
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				env, upstream := newDecisionsHandlerFixture(t, 900, 901)
+				env.accounts[900].Priority, env.accounts[901].Priority = 0, 10
+				slots := &decisionsSlotTracker{
+					fakeConcurrencyCache: &fakeConcurrencyCache{},
+					acquired:             map[int64]int{},
+					released:             map[int64]int{},
+				}
+				var policyCalls atomic.Int32
+				repo := decisionsOwnershipAccounts{byID: env.accounts, policyCalls: &policyCalls}
+				useDecisionsGateway(env, nil, decisionsGatewayOptions{
+					accounts:          []*service.Account{env.accounts[900], env.accounts[901]},
+					accountRepo:       repo,
+					concurrencyCache:  slots,
+					httpUpstream:      upstream,
+					disconnectTimeout: tc.timeout,
+					rateLimitService:  service.NewRateLimitService(repo, nil, &config.Config{}, nil, nil),
+				})
+				started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(unblock)
+				var canceled atomic.Bool
+				signal := sync.OnceFunc(func() { close(started) })
+				upstream.do = func(req *http.Request, _ int64) (*http.Response, error) {
+					attempt, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), 30*time.Second)
+					signal()
+					select {
+					case <-release:
+						return &http.Response{
+							StatusCode: tc.status,
+							Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"rid-decisions-drain"}},
+							Body:       &decisionsCancelAfterEOF{Reader: strings.NewReader(tc.reply), onClose: cancel},
+						}, nil
+					case <-attempt.Done():
+						canceled.Store(true)
+						cancel()
+						return nil, attempt.Err()
+					case <-time.After(5 * time.Second):
+						cancel()
+						return nil, context.DeadlineExceeded
+					}
+				}
+
+				log, logs := newDrainObserverLogger()
+				ctx, cancel := context.WithCancel(logger.IntoContext(context.Background(), log))
+				defer cancel()
+				if tc.status == 0 {
+					// Cancel synchronously after the slot count changes but before acquisition returns.
+					ctx = context.WithValue(ctx, slots, cancel)
+				}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).
+					WithContext(context.WithValue(ctx, ctxkey.Group, env.group))
+				c.Set(string(middleware.ContextKeyAPIKey), env.apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: env.apiKey.UserID, Concurrency: 5})
+				go func() {
+					defer close(done)
+					if bridge {
+						env.h.SystemOneDecisions(c)
+					} else {
+						env.h.GeminiV1BetaDecisions(c)
+					}
+				}()
+				if tc.status != 0 {
+					select {
+					case <-started:
+					case <-time.After(5 * time.Second):
+						t.Fatal("The upstream request did not start")
+					}
+					cancel()
+					if tc.timeout > 1 {
+						drain := service.NonStreamDisconnectDrainFromContext(c.Request.Context())
+						require.NotNil(t, drain)
+						require.Eventually(t, func() bool {
+							_, disconnected := drain.DisconnectedAt()
+							return disconnected
+						}, time.Second, time.Millisecond)
+						_, userReleased := slots.userCounts()
+						_, accountReleased := slots.counts(900)
+						require.Zero(t, userReleased)
+						require.Zero(t, accountReleased)
+						unblock()
+					}
+				}
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("The handler did not finish")
+				}
+				require.Zero(t, rec.Body.Len())
+				require.False(t, c.Writer.Written())
+				require.Equal(t, statusClientClosedRequest, c.Writer.Status())
+				require.Zero(t, policyCalls.Load())
+				users, userReleased := slots.userCounts()
+				accounts, accountReleased := slots.counts(900)
+				require.Equal(t, [4]int{1, 1, 1, 1}, [4]int{users, userReleased, accounts, accountReleased})
+				if tc.status == 0 {
+					require.Empty(t, upstream.callIDs())
+					require.Empty(t, env.usage.totals())
+					return
+				}
+				require.Equal(t, []int64{900}, upstream.callIDs())
+				require.Equal(t, tc.timeout <= 1, canceled.Load())
+				billed := logs.FilterMessage("gateway.nonstream_client_disconnected_billed").All()
+				unbilled := logs.FilterMessage("gateway.nonstream_client_disconnected_unbilled").All()
+				if tc.status == 200 && tc.timeout > 1 {
+					require.InDelta(t, 0.10, env.waitForUsage(t, 1)[0], 1e-12)
+					require.Len(t, env.usage.totals(), 1)
+					require.Equal(t, 1_000_000, env.usage.first().InputTokens)
+					require.Len(t, billed, 1)
+					require.Empty(t, unbilled)
+					if bridge {
+						require.Equal(t, tc.name == "prompt block", service.IsOpsRequestScopedError(c))
+						require.Equal(t, tc.name == "projection error", len(systemOneDecisionsResponseErrors(c)) == 1)
+					}
+					return
+				}
+				require.Empty(t, env.usage.totals())
+				require.Empty(t, billed)
+				if tc.timeout > 0 {
+					require.Len(t, unbilled, 1)
+					fields := unbilled[0].ContextMap()
+					if tc.timeout == 1 {
+						require.Equal(t, "drain_timeout", fields["reason"])
+					} else {
+						require.Equal(t, "upstream_status", fields["reason"])
+						require.Equal(t, int64(tc.status), fields["upstream_status_code"])
+					}
+				}
+			})
+		}
 	}
 }
