@@ -473,10 +473,10 @@ index 0000000..a1039b9
 +}
 diff --git a/backend/internal/pkg/geminidecisions/decisions.go b/backend/internal/pkg/geminidecisions/decisions.go
 new file mode 100644
-index 0000000..54853db
+index 0000000..fc8fff6
 --- /dev/null
 +++ b/backend/internal/pkg/geminidecisions/decisions.go
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,457 @@
 +// Package geminidecisions reads gateway metadata from native Decisions payloads
 +// and translates the System One bridge protocol.
 +package geminidecisions
@@ -584,8 +584,13 @@ index 0000000..54853db
 +// GeminiDecisionsModel is the Gemini model that serves Decisions.
 +const GeminiDecisionsModel = "gemini-decision-1"
 +
-+// systemOneJevLatestModel is the TypeSafe model name that the bridge canonicalizes.
-+const systemOneJevLatestModel = "jev-latest"
++// IsJevModel identifies an unpadded System One alias with a nonempty suffix.
++func IsJevModel(model string) bool {
++	if model == "" || strings.TrimSpace(model) != model {
++		return false
++	}
++	return len(model) > len("jev-") && strings.HasPrefix(strings.ToLower(model), "jev-")
++}
 +
 +var (
 +	systemOneRequestFields  = []string{"model", "state", "questions", "stream"}
@@ -652,13 +657,13 @@ index 0000000..54853db
 +		return "", "", errors.New("model must be a non-empty string")
 +	}
 +	clientModel = strings.TrimPrefix(bodyModel, "models/")
-+	known := bodyModel == systemOneJevLatestModel || bodyModel == GeminiDecisionsModel ||
++	known := IsJevModel(bodyModel) || bodyModel == GeminiDecisionsModel ||
 +		bodyModel == "models/"+GeminiDecisionsModel
-+	if !known && (resolvedModel == "" || clientModel != resolvedModel) {
++	if !known && (resolvedModel == "" || clientModel != resolvedModel || IsJevModel(resolvedModel) || strings.EqualFold(resolvedModel, "jev-")) {
 +		return "", "", systemOneModelError(resolvedModel)
 +	}
 +	baseModel = GeminiDecisionsModel
-+	if resolvedModel != "" && resolvedModel != systemOneJevLatestModel {
++	if resolvedModel != "" && !IsJevModel(resolvedModel) {
 +		baseModel = resolvedModel
 +	}
 +	return clientModel, baseModel, nil
@@ -666,10 +671,10 @@ index 0000000..54853db
 +
 +// systemOneModelError names the accepted models and a distinct Composite target.
 +func systemOneModelError(resolvedModel string) error {
-+	if resolvedModel != "" && resolvedModel != systemOneJevLatestModel && resolvedModel != GeminiDecisionsModel {
-+		return fmt.Errorf("model must be %s, %s, or %s", systemOneJevLatestModel, GeminiDecisionsModel, resolvedModel)
++	if resolvedModel != "" && !IsJevModel(resolvedModel) && resolvedModel != GeminiDecisionsModel {
++		return fmt.Errorf("model must be jev-*, %s, or %s", GeminiDecisionsModel, resolvedModel)
 +	}
-+	return fmt.Errorf("model must be %s or %s", systemOneJevLatestModel, GeminiDecisionsModel)
++	return fmt.Errorf("model must be jev-* or %s", GeminiDecisionsModel)
 +}
 +
 +// checkSystemOneStream drops an absent, null, or false stream flag.
@@ -952,7 +957,7 @@ index a3c3e4a..0db514c 100644
  		return extractChatLikeSegments(root)
  	case "anthropic_messages", "claude_messages", "messages":
 diff --git a/backend/internal/server/routes/gateway.go b/backend/internal/server/routes/gateway.go
-index 03dc752..82c60e5 100644
+index c63d3b4..9546e6a 100644
 --- a/backend/internal/server/routes/gateway.go
 +++ b/backend/internal/server/routes/gateway.go
 @@ -4,6 +4,7 @@ import (
@@ -986,7 +991,7 @@ index 03dc752..82c60e5 100644
  		gemini.GET("/models", h.Gateway.GeminiV1BetaListModels)
  		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
  		// Gin treats ":" as a param marker, but Gemini uses "{model}:{action}" in the same segment.
-@@ -764,6 +772,14 @@ func compositeTargetPlatformMiddleware(
+@@ -765,6 +773,14 @@ func compositeTargetPlatformMiddleware(
  					return
  				}
  			}
@@ -1001,26 +1006,7 @@ index 03dc752..82c60e5 100644
  			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
  			if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
  				if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
-@@ -793,6 +809,18 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
- 		apiKey, ok := middleware.GetAPIKeyFromContext(c)
- 		if ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
- 			model := compositeGeminiModelFromParams(c)
-+			if model == "" && c.Request.Method == http.MethodPost && c.FullPath() == handler.EndpointGeminiV1BetaDecisions {
-+				body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
-+				if err != nil {
-+					if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
-+						return
-+					}
-+					middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_route", err)
-+					return
-+				}
-+				model = strings.TrimPrefix(requestmodel.FromBodyForRoute(c.FullPath(), c.GetHeader("Content-Type"), body), "models/")
-+				requestmodel.ResetRequestBody(c.Request, body)
-+			}
- 			if model != "" {
- 				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
- 				if err != nil {
-@@ -853,6 +881,28 @@ func narrowCompositeDecisionForGeminiEndpoint(decision service.CompositeRouteDec
+@@ -866,6 +882,28 @@ func narrowCompositeDecisionForGeminiEndpoint(decision service.CompositeRouteDec
  	return decision, true
  }
  
@@ -1050,7 +1036,7 @@ index 03dc752..82c60e5 100644
  // /custom-voices/:voice_id[/audio] routes.
  //
 diff --git a/backend/internal/server/routes/prompt_audit_route_coverage_test.go b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-index 34ab695..d4f55c7 100644
+index bdd8689..52292ff 100644
 --- a/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 +++ b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 @@ -29,7 +29,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
@@ -1065,17 +1051,17 @@ index 34ab695..d4f55c7 100644
 @@ -48,6 +48,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
  		"/videos/extensions":        {"grok_media.go"},
  		"/models/*modelAction":      {"gemini_v1beta_handler.go"},
- 		"/cachedContents":           {"gemini_cached_contents_handler.go"},
+ 		"/interactions":             {"gemini_interactions_handler.go"},
 +		"/decisions":                {"gemini_decisions_handler.go"},
+ 		"/cachedContents":           {"gemini_cached_contents_handler.go"},
  		"/tts":                      {"grok_audio.go"},
  		"/web_search":               {"gateway_web_search.go"},
- 		"/x_search":                 {"gateway_web_search.go"},
 diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
-index 3ccf2b6..75a8121 100644
+index 94a5250..049f3f9 100644
 --- a/backend/internal/service/billing_service.go
 +++ b/backend/internal/service/billing_service.go
-@@ -793,6 +793,12 @@ func (s *BillingService) initFallbackPricing() {
- 		SupportsCacheBreakdown: false,
+@@ -806,6 +806,12 @@ func (s *BillingService) initFallbackPricing() {
+ 		s.fallbackPrices[model] = jevPricing
  	}
  
 +	// Gemini Decisions bills input tokens only: $0.10 per million tokens.
@@ -1084,10 +1070,10 @@ index 3ccf2b6..75a8121 100644
 +		CacheReadPricePerToken: 0.10 / 1_000_000,
 +	}
 +
- 	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
- 	s.fallbackPrices["jev-latest"] = &ModelPricing{
- 		InputPricePerToken:  0.042 / 1_000_000,
-@@ -1224,6 +1230,9 @@ func (s *BillingService) initFallbackPricing() {
+ 	// ---- 智谱 GLM（Z.AI）----
+ 	// Source: https://docs.z.ai/guides/overview/pricing (USD per 1M tokens)
+ 	// 注意：CacheReadPricePerToken 即"缓存命中"价格，CacheCreationPricePerToken 留空（智谱未公开写入价，按 0 处理）。
+@@ -1255,6 +1261,9 @@ func (s *BillingService) initFallbackPricing() {
  // getFallbackPricing 根据模型系列获取回退价格
  func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
  	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
@@ -1157,10 +1143,10 @@ index c1b5e2b..0f2c0c7 100644
  	}
 diff --git a/backend/internal/service/gemini_decisions_service.go b/backend/internal/service/gemini_decisions_service.go
 new file mode 100644
-index 0000000..392c1da
+index 0000000..068d9a2
 --- /dev/null
 +++ b/backend/internal/service/gemini_decisions_service.go
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,291 @@
 +package service
 +
 +import (
@@ -1174,7 +1160,6 @@ index 0000000..392c1da
 +
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/geminidecisions"
-+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 +	"github.com/gin-gonic/gin"
 +)
 +
@@ -1421,14 +1406,14 @@ index 0000000..392c1da
 +		upstreamModel = mapped
 +	} else if !channelMapped {
 +		if publicModel := GeminiDecisionsOwnershipModel(ctx); publicModel != "" {
-+			if claimed := strings.TrimPrefix(strings.TrimSpace(account.GetMappedModel(publicModel)), "models/"); claimed != "" && claimed != typesafe.JevLatestModel {
++			if claimed := strings.TrimPrefix(strings.TrimSpace(account.GetMappedModel(publicModel)), "models/"); claimed != "" && !geminidecisions.IsJevModel(claimed) {
 +				upstreamModel = claimed
 +			}
 +		}
 +	}
-+	if upstreamModel == "" || upstreamModel == typesafe.JevLatestModel {
++	if upstreamModel == "" || geminidecisions.IsJevModel(upstreamModel) {
 +		upstreamModel = effectiveModel
-+		if effectiveModel == "" || effectiveModel == typesafe.JevLatestModel {
++		if effectiveModel == "" || geminidecisions.IsJevModel(effectiveModel) {
 +			upstreamModel = geminidecisions.GeminiDecisionsModel
 +		}
 +	}

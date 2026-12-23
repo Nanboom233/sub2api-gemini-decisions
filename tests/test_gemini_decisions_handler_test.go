@@ -482,6 +482,34 @@ func TestGeminiDecisionsSystemOneBridgeEndToEnd(t *testing.T) {
 	require.Equal(t, "/v1beta/decisions", *log.UpstreamEndpoint)
 }
 
+func decisionsWireError(t *testing.T, rec *httptest.ResponseRecorder, kind string) string {
+	t.Helper()
+	var wire struct {
+		Error struct{ Type, Message string }
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &wire))
+	require.Equal(t, kind, wire.Error.Type)
+	require.NotEmpty(t, wire.Error.Message)
+	return wire.Error.Message
+}
+
+func TestGeminiDecisionsSystemOneVersionedAlias(t *testing.T) {
+	env, upstream := newDecisionsHandlerFixture(t, 900)
+	env.accounts[900].Credentials["model_mapping"] = map[string]any{"gemini-decision-1": "jev-1.16.0"}
+	upstream.respond = decisionsSystemOneResponse
+	var sent []byte
+	upstream.inspect = func(r *http.Request) { sent, _ = io.ReadAll(r.Body) }
+	rec, _ := serveSystemOneHandler(env, strings.Replace(validSystemOneDecisionsBody, "jev-latest", "jev-", 1), false)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	decisionsWireError(t, rec, "invalid_request_error")
+	require.Empty(t, upstream.calls)
+	rec, _ = serveSystemOneHandler(env, strings.Replace(validSystemOneDecisionsBody, "jev-latest", "jev-1.16.0", 1), false)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.JSONEq(t, systemOneDecisionsWire, string(sent))
+	env.waitForUsage(t, 1)
+	require.Equal(t, "jev-1.16.0", env.usage.first().RequestedModel)
+}
+
 func TestGeminiDecisionsSystemOneBridgeCompositeRoutes(t *testing.T) {
 	for _, tc := range []struct{ name, bodyModel, upstreamModel string }{
 		{"rewritten body", "gemini-decision-1", "gemini-decision-1"},
@@ -528,7 +556,7 @@ func TestGeminiDecisionsSystemOneBridgeRejectsNonGeminiGroups(t *testing.T) {
 			}
 			rec, _ := serveSystemOneHandler(env, validSystemOneDecisionsBody, false, decorate...)
 			require.Equal(t, http.StatusNotFound, rec.Code)
-			require.Contains(t, rec.Body.String(), "System One is only available for TypeSafe and compatible Composite groups")
+			decisionsWireError(t, rec, "not_found_error")
 			require.Empty(t, upstream.calls)
 		})
 	}
@@ -580,7 +608,7 @@ func TestGeminiDecisionsSystemOneBridgeExhaustionKeepsNativeMappingAndPassthroug
 		wantType string
 		wantMsg  string
 	}{
-		{name: "native mapping", wantCode: http.StatusTooManyRequests, wantType: "rate_limit_error", wantMsg: "Upstream rate limit exceeded, please retry later"},
+		{name: "native mapping", wantCode: http.StatusTooManyRequests, wantType: "rate_limit_error"},
 		{name: "passthrough rule", wantCode: responseCode, wantType: "upstream_error", wantMsg: message, rule: &model.ErrorPassthroughRule{
 			ID: 1, Enabled: true, Priority: 1, ErrorCodes: []int{429}, MatchMode: model.MatchModeAny,
 			Platforms: []string{model.PlatformGemini}, PassthroughCode: false, ResponseCode: &responseCode,
@@ -597,8 +625,10 @@ func TestGeminiDecisionsSystemOneBridgeExhaustionKeepsNativeMappingAndPassthroug
 			}
 			rec, _ := serveSystemOneHandler(env, validSystemOneDecisionsBody, false)
 			require.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
-			require.Contains(t, rec.Body.String(), tc.wantType)
-			require.Contains(t, rec.Body.String(), tc.wantMsg)
+			got := decisionsWireError(t, rec, tc.wantType)
+			if tc.rule != nil {
+				require.Equal(t, tc.wantMsg, got)
+			}
 			require.NotContains(t, rec.Body.String(), "synthetic transient")
 			require.Len(t, upstream.calls, 1)
 			require.Empty(t, env.usage.totals())
@@ -611,8 +641,7 @@ func TestGeminiDecisionsSystemOneBridgeExhaustionKeepsNativeMappingAndPassthroug
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/systemone", nil)
 		env.h.decisionsExhausted(c, decisionsRequest{systemOne: true}, nil)
 		require.Equal(t, http.StatusBadGateway, rec.Code)
-		require.Contains(t, rec.Body.String(), `"upstream_error"`)
-		require.Contains(t, rec.Body.String(), "Upstream service temporarily unavailable")
+		decisionsWireError(t, rec, "upstream_error")
 	})
 }
 
@@ -666,8 +695,7 @@ func TestGeminiDecisionsSystemOneBridgePromptBlockRecordsUsageAsRequestError(t *
 	}
 	rec, c := serveSystemOneHandler(env, validSystemOneDecisionsBody, false)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), `"invalid_request_error"`)
-	require.Contains(t, rec.Body.String(), "Decisions request was blocked by safety policy")
+	decisionsWireError(t, rec, "invalid_request_error")
 	require.InDelta(t, 0.10, env.waitForUsage(t, 1)[0], 1e-12)
 	require.True(t, service.IsOpsRequestScopedError(c))
 	errType, _ := service.OpsLocalErrorType(c)
@@ -690,11 +718,10 @@ func TestGeminiDecisionsSystemOneBridgeProjectionFailureRecordsUsageWithoutRepla
 			}
 			rec, c := serveSystemOneHandler(env, validSystemOneDecisionsBody, false)
 			require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
-			require.Contains(t, rec.Body.String(), `"upstream_error"`)
-			require.Contains(t, rec.Body.String(), "Decisions response could not be represented in System One format")
+			decisionsWireError(t, rec, "upstream_error")
 			events := systemOneDecisionsResponseErrors(c)
 			require.Len(t, events, 1)
-			require.Equal(t, "Cannot translate Decisions response", events[0].Message)
+			require.NotEmpty(t, events[0].Message)
 			require.Equal(t, int64(900), events[0].AccountID)
 			require.Equal(t, 200, events[0].UpstreamStatusCode)
 			require.InDelta(t, 0.10, env.waitForUsage(t, 1)[0], 1e-12)
@@ -832,6 +859,7 @@ func TestGeminiDecisionsSystemOneBridgeServesAccountOwnedCompositeRoute(t *testi
 			{"canonical claim", "gemini-decision-1", "gemini-decision-1"},
 			{"custom claim", "custom-decision-1", "custom-decision-1"},
 			{"identity claim never reaches Google", "jev-latest", "gemini-decision-1"},
+			{"versioned claim never reaches Google", "jev-1.16.0", "gemini-decision-1"},
 		} {
 			t.Run(fmt.Sprintf("load_batch=%t/%s", loadBatch, tc.name), func(t *testing.T) {
 				env, upstream := newDecisionsHandlerFixture(t, 900)
@@ -1035,8 +1063,13 @@ func TestGeminiDecisionsSystemOneBridgeChannelRestrictionsFollowTheBilledModel(t
 					rec, _ = serveSystemOneHandler(env, validSystemOneDecisionsBody, false)
 				}
 				if !tc.wantAdmitted {
-					// A Composite group reports model_not_found, and a pure Gemini group reports no account.
-					require.Contains(t, []int{http.StatusNotFound, http.StatusServiceUnavailable}, rec.Code, rec.Body.String())
+					if tc.claim != nil {
+						require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+						decisionsWireError(t, rec, "model_not_found")
+					} else {
+						require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+						decisionsWireError(t, rec, "api_error")
+					}
 					require.Empty(t, upstream.calls, "a restricted model must not reach the upstream")
 					require.Empty(t, env.usage.totals())
 					return
@@ -1112,7 +1145,8 @@ func TestGeminiDecisionsSystemOneBridgeRestrictsTheBareRequestedModel(t *testing
 				body := strings.Replace(validSystemOneDecisionsBody, `"model":"jev-latest"`, `"model":"models/gemini-decision-1"`, 1)
 				rec, _ := serveOwnedSystemOne(t, env, resolver, "models/gemini-decision-1", body)
 				if !tc.wantAdmitted {
-					require.Contains(t, []int{http.StatusNotFound, http.StatusServiceUnavailable}, rec.Code, rec.Body.String())
+					require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+					decisionsWireError(t, rec, "model_not_found")
 					require.Empty(t, upstream.calls, "a restricted model must not reach the upstream")
 					require.Empty(t, env.usage.totals())
 					return

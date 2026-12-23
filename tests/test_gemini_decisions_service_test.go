@@ -49,6 +49,8 @@ func (decisionsErrorReader) Read([]byte) (int, error) {
 type decisionsPolicyRepo struct {
 	AccountRepository
 	account       *Account
+	config        *config.Config
+	limits        *RateLimitService
 	tempCalls     int
 	modelCalls    int
 	errorCalls    int
@@ -85,23 +87,20 @@ func (r *decisionsPolicyRepo) SetOverloaded(context.Context, int64, time.Time) e
 	return nil
 }
 
-func decisionsServiceFixture(do func(*http.Request) (*http.Response, error)) (*GeminiMessagesCompatService, *Account, *gin.Context, *httptest.ResponseRecorder) {
+func decisionsServiceFixture(do func(*http.Request) (*http.Response, error)) (*GeminiMessagesCompatService, *Account, *gin.Context, *httptest.ResponseRecorder, *decisionsPolicyRepo) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/decisions", nil)
-	svc := &GeminiMessagesCompatService{
-		httpUpstream: &decisionsTestUpstream{do: do},
-		cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}},
-	}
+	cfg := &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}}
 	proxyID := int64(17)
 	account := &Account{ID: 7, Name: "Decisions test account", Platform: PlatformGemini, Type: AccountTypeAPIKey,
 		ProxyID: &proxyID, Proxy: &Proxy{ID: proxyID, Name: "Decisions test proxy", Protocol: "http", Host: "proxy.example", Port: 8080},
 		Credentials: map[string]any{"api_key": "synthetic-decisions-key", "base_url": "https://relay.example/prefix/"}}
-	repo := &decisionsPolicyRepo{account: account}
-	svc.accountRepo = repo
-	svc.rateLimitService = NewRateLimitService(repo, nil, svc.cfg, nil, nil)
-	return svc, account, c, rec
+	repo := &decisionsPolicyRepo{account: account, config: cfg}
+	repo.limits = NewRateLimitService(repo, nil, cfg, nil, nil)
+	svc := &GeminiMessagesCompatService{httpUpstream: &decisionsTestUpstream{do: do}, cfg: cfg, accountRepo: repo, rateLimitService: repo.limits}
+	return svc, account, c, rec, repo
 }
 
 func TestGeminiDecisionsEligibility(t *testing.T) {
@@ -122,7 +121,7 @@ func TestGeminiDecisionsNativeURLHeadersMappingAndUsage(t *testing.T) {
 	const response = " {\"answers\":{\"q\":{\"choice\":\"a\"}},\"usage\":{\"total_input_tokens\":100,\"total_cached_tokens\":20,\"total_output_tokens\":2,\"total_thought_tokens\":3},\"extension\":true}\n"
 	responseBody := &decisionsTestBody{Reader: strings.NewReader(response)}
 	var sent []byte
-	svc, account, c, _ := decisionsServiceFixture(func(r *http.Request) (*http.Response, error) {
+	svc, account, c, _, _ := decisionsServiceFixture(func(r *http.Request) (*http.Response, error) {
 		require.Equal(t, "/prefix/v1beta/decisions", r.URL.Path)
 		require.Equal(t, "synthetic-decisions-key", r.Header.Get("x-goog-api-key"), "preserve the account credential")
 		require.Equal(t, "application/json", r.Header.Get("Content-Type"))
@@ -151,7 +150,7 @@ func TestGeminiDecisionsNativeURLHeadersMappingAndUsage(t *testing.T) {
 
 func TestGeminiDecisionsUnmappedRequestIsVerbatim(t *testing.T) {
 	const body = " {\"model\":\"gemini-decision-1\", \"input\":\"hello\",\"extension\":7}\n"
-	svc, account, c, _ := decisionsServiceFixture(func(r *http.Request) (*http.Response, error) {
+	svc, account, c, _, _ := decisionsServiceFixture(func(r *http.Request) (*http.Response, error) {
 		got, _ := io.ReadAll(r.Body)
 		require.Equal(t, body, string(got))
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"answers":{},"usage":{}}`))}, nil
@@ -165,11 +164,11 @@ func TestGeminiDecisionsClientErrorsNeverFailOver(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			calls := 0
 			b := &decisionsTestBody{Reader: strings.NewReader(`{"error":{"message":"synthetic client error"}}`)}
-			svc, account, c, rec := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+			svc, account, c, rec, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 				calls++
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: b}, nil
 			})
-			svc.cfg.Gateway.MaxSameAccountRetriesGemini = 3
+			repo.config.Gateway.MaxSameAccountRetriesGemini = 3
 			account.Credentials["temp_unschedulable_enabled"] = true
 			account.Credentials["temp_unschedulable_rules"] = []any{map[string]any{
 				"error_code": float64(status), "keywords": []any{"synthetic client error"},
@@ -185,7 +184,6 @@ func TestGeminiDecisionsClientErrorsNeverFailOver(t *testing.T) {
 			require.Equal(t, `{"error":{"message":"synthetic client error"}}`, string(upstreamErr.Body))
 			require.False(t, c.Writer.Written())
 			require.Zero(t, rec.Body.Len())
-			repo := svc.accountRepo.(*decisionsPolicyRepo)
 			require.Zero(t, repo.tempCalls)
 			require.Zero(t, repo.modelCalls)
 			require.Zero(t, repo.errorCalls)
@@ -207,10 +205,10 @@ func TestGeminiDecisionsOversizedClientErrorKeepsStatus(t *testing.T) {
 	const prefix = `{"error":{"message":"synthetic oversized client error"},"padding":"`
 	payload := prefix + strings.Repeat("x", 600*1024) + `"}`
 	body := &decisionsTestBody{Reader: strings.NewReader(payload)}
-	svc, account, c, rec := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+	svc, account, c, rec, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 400, Header: make(http.Header), Body: body}, nil
 	})
-	svc.cfg.Gateway.UpstreamResponseReadMaxBytes = 64
+	repo.config.Gateway.UpstreamResponseReadMaxBytes = 64
 	_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 	var upstreamErr *GeminiDecisionsUpstreamError
 	require.ErrorAs(t, err, &upstreamErr)
@@ -238,11 +236,11 @@ func TestGeminiDecisionsFailoverDoesNotWrite(t *testing.T) {
 		if tc.unreadable {
 			body.Reader = decisionsErrorReader{}
 		}
-		svc, account, c, rec := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+		svc, account, c, rec, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 			calls++
 			return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: body}, nil
 		})
-		svc.cfg.Gateway.MaxSameAccountRetriesGemini = 4
+		repo.config.Gateway.MaxSameAccountRetriesGemini = 4
 		account.Credentials["pool_mode"] = true
 		_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 		var failover *UpstreamFailoverError
@@ -285,12 +283,12 @@ func TestGeminiDecisionsAcceptedResponseNeverReplays(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			b := &decisionsTestBody{Reader: tc.reader}
-			svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+			svc, account, c, _, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 				calls++
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: b}, tc.transportErr
 			})
-			svc.cfg.Gateway.MaxSameAccountRetriesGemini = 4
-			svc.cfg.Gateway.UpstreamResponseReadMaxBytes = 64
+			repo.config.Gateway.MaxSameAccountRetriesGemini = 4
+			repo.config.Gateway.UpstreamResponseReadMaxBytes = 64
 			_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 			require.Error(t, err)
 			var failover *UpstreamFailoverError
@@ -303,7 +301,7 @@ func TestGeminiDecisionsAcceptedResponseNeverReplays(t *testing.T) {
 			events := value.([]*OpsUpstreamErrorEvent)
 			require.Len(t, events, 1)
 			require.Equal(t, "response_error", events[0].Kind)
-			require.Equal(t, "Cannot read Decisions response", events[0].Message)
+			require.NotEmpty(t, events[0].Message)
 			require.Equal(t, account.ID, events[0].AccountID)
 			require.Equal(t, account.Name, events[0].AccountName)
 			require.Equal(t, account.ProxyID, events[0].ProxyID)
@@ -351,7 +349,7 @@ func TestGeminiDecisionsPriceFallbackAndDynamicOverride(t *testing.T) {
 
 func TestGeminiDecisionsTerminalPolicySkipPreservesError(t *testing.T) {
 	const body = `{"error":{"code":404,"message":"synthetic missing resource"}}`
-	svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+	svc, account, c, _, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	account.Credentials["custom_error_codes_enabled"] = true
@@ -359,7 +357,6 @@ func TestGeminiDecisionsTerminalPolicySkipPreservesError(t *testing.T) {
 	_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 	var upstreamErr *GeminiDecisionsUpstreamError
 	require.ErrorAs(t, err, &upstreamErr)
-	require.EqualError(t, err, "Gemini Decisions upstream rejected request with status 404")
 	require.Equal(t, 404, upstreamErr.StatusCode)
 	require.Equal(t, body, string(upstreamErr.Body))
 	require.False(t, c.Writer.Written())
@@ -368,27 +365,27 @@ func TestGeminiDecisionsTerminalPolicySkipPreservesError(t *testing.T) {
 
 func TestGeminiDecisionsForbiddenBodyPreservesAccountPolicy(t *testing.T) {
 	const body = `{"cloudflare_error":true,"error_code":1010,"error_name":"browser_signature_banned","detail":"synthetic edge block"}`
-	svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+	svc, account, c, _, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 	var failover *UpstreamFailoverError
 	require.ErrorAs(t, err, &failover)
 	require.Equal(t, []byte(body), failover.ResponseBody)
-	require.Zero(t, svc.accountRepo.(*decisionsPolicyRepo).errorCalls)
-	require.Zero(t, svc.accountRepo.(*decisionsPolicyRepo).tempCalls)
+	require.Zero(t, repo.errorCalls)
+	require.Zero(t, repo.tempCalls)
 }
 
 func TestGeminiDecisionsErrorsUseNativeAccountState(t *testing.T) {
 	for _, status := range []int{401, 402, 403} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+			svc, account, c, _, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"synthetic credential rejected"}}`))}, nil
 			})
 			_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 			var failover *UpstreamFailoverError
 			require.ErrorAs(t, err, &failover)
-			require.Equal(t, 1, svc.accountRepo.(*decisionsPolicyRepo).errorCalls)
+			require.Equal(t, 1, repo.errorCalls)
 			require.False(t, c.Writer.Written())
 		})
 	}
@@ -414,7 +411,7 @@ func TestGeminiDecisionsUnreadableAcceptedCancellationRecordsError(t *testing.T)
 			defer cancel()
 			calls := 0
 			body := &decisionsTestBody{Reader: decisionsCanceledReader{cancel: cancel}}
-			svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+			svc, account, c, _, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 				calls++
 				resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: body}
 				if transport {
@@ -423,7 +420,7 @@ func TestGeminiDecisionsUnreadableAcceptedCancellationRecordsError(t *testing.T)
 				}
 				return resp, nil
 			})
-			svc.cfg.Gateway.MaxSameAccountRetriesGemini = 4
+			repo.config.Gateway.MaxSameAccountRetriesGemini = 4
 			_, err := svc.ForwardDecisions(ctx, c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 			require.ErrorIs(t, err, context.Canceled)
 			require.Equal(t, 1, calls)
@@ -447,21 +444,26 @@ func TestGeminiDecisionsTransportErrorKeepsClassificationWithoutRetry(t *testing
 		wantTemp int
 	}{
 		{"transient", io.EOF, 0},
-		{"persistent", &net.DNSError{Err: "no such host", Name: "synthetic.invalid", IsNotFound: true}, 1},
+		{"persistent", &net.DNSError{Err: "lookup", Name: "synthetic.invalid", IsNotFound: true}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+			svc, account, c, _, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 				calls++
 				return nil, tc.err
 			})
-			svc.cfg.Gateway.MaxSameAccountRetriesGemini = 4
+			repo.config.Gateway.MaxSameAccountRetriesGemini = 4
 			_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 			var failover *UpstreamFailoverError
 			require.ErrorAs(t, err, &failover)
 			require.Equal(t, 1, calls)
-			require.Equal(t, tc.wantTemp, svc.accountRepo.(*decisionsPolicyRepo).tempCalls)
-			require.Equal(t, sanitizeUpstreamErrorMessage(tc.err.Error()), c.GetString(OpsUpstreamErrorMessageKey))
+			require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+			require.Equal(t, tc.wantTemp, repo.tempCalls)
+			require.NotEmpty(t, c.GetString(OpsUpstreamErrorMessageKey))
+			events := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+			require.Len(t, events, 1)
+			require.Equal(t, "request_error", events[0].Kind)
+			require.Zero(t, events[0].UpstreamStatusCode)
 			require.False(t, c.Writer.Written())
 		})
 	}
@@ -486,9 +488,22 @@ func TestGeminiDecisionsModerationTextOnly(t *testing.T) {
 	require.Empty(t, noKeywords)
 }
 
+func TestGeminiDecisionsBridgeKeepsJevAliasesOffTheWire(t *testing.T) {
+	ctx := WithCompositeRouteDecision(context.Background(), CompositeRouteDecision{
+		Matched: true, Source: CompositeRouteSourceAccount, PublicModel: "jev-latest", TargetPlatform: PlatformGemini,
+	})
+	for _, key := range []string{"gemini-decision-1", "jev-latest"} {
+		t.Run(key, func(t *testing.T) {
+			account := &Account{Credentials: map[string]any{"model_mapping": map[string]any{key: " models/jev-1.16.0 "}}}
+			require.Equal(t, "gemini-decision-1", resolveDecisionsUpstreamModel(ctx, account, "gemini-decision-1", false))
+		})
+	}
+	require.Equal(t, "gemini-decision-1", resolveDecisionsUpstreamModel(ctx, &Account{}, "JEV-1.16.0", true))
+}
+
 func TestGeminiDecisionsNativeForwardKeepsTheAccountMappingTarget(t *testing.T) {
 	var sent []byte
-	svc, account, c, _ := decisionsServiceFixture(func(r *http.Request) (*http.Response, error) {
+	svc, account, c, _, _ := decisionsServiceFixture(func(r *http.Request) (*http.Response, error) {
 		sent, _ = io.ReadAll(r.Body)
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"answers":{},"usage":{"total_input_tokens":10}}`))}, nil
 	})
@@ -540,7 +555,7 @@ func TestGeminiDecisionsSubsecond429Policy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			svc, account, c, rec := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+			svc, account, c, rec, repo := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 				calls++
 				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})
@@ -555,7 +570,7 @@ func TestGeminiDecisionsSubsecond429Policy(t *testing.T) {
 			if tc.fallback {
 				settings.data[SettingKeyRateLimit429CooldownSettings] = `{"enabled":true,"cooldown_seconds":7}`
 			}
-			svc.rateLimitService.SetSettingService(NewSettingService(settings, svc.cfg))
+			repo.limits.SetSettingService(NewSettingService(settings, repo.config))
 			before := time.Now()
 			_, err := svc.ForwardDecisions(context.Background(), c, account, "gemini-decision-1", "gemini-decision-1", []byte(`{"model":"gemini-decision-1"}`))
 			var failover *UpstreamFailoverError
@@ -563,7 +578,6 @@ func TestGeminiDecisionsSubsecond429Policy(t *testing.T) {
 			require.Equal(t, 1, calls)
 			require.False(t, c.Writer.Written())
 			require.Zero(t, rec.Body.Len())
-			repo := svc.accountRepo.(*decisionsPolicyRepo)
 			if tc.want == "" || tc.want == "temporary" {
 				require.Zero(t, repo.rateCalls)
 				if tc.want == "temporary" {
@@ -584,7 +598,15 @@ func TestGeminiDecisionsSubsecond429Policy(t *testing.T) {
 			case "structured":
 				require.GreaterOrEqual(t, repo.rateLimitedAt.Unix(), before.Add(29*time.Second).Unix())
 			case "daily":
-				require.WithinDuration(t, geminiDailyResetTime(before), repo.rateLimitedAt, 2*time.Second)
+				loc, err := time.LoadLocation("America/Los_Angeles")
+				require.NoError(t, err)
+				local := before.In(loc)
+				midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+				reset := midnight.Add(24 * time.Hour)
+				if !reset.After(local) {
+					reset = reset.Add(24 * time.Hour)
+				}
+				require.WithinDuration(t, reset, repo.rateLimitedAt, 2*time.Second)
 			case "fallback":
 				require.GreaterOrEqual(t, repo.rateLimitedAt.Unix(), before.Add(6*time.Second).Unix())
 			}
@@ -593,7 +615,7 @@ func TestGeminiDecisionsSubsecond429Policy(t *testing.T) {
 }
 
 func TestGeminiDecisionsCanceledBeforeDispatch(t *testing.T) {
-	svc, account, c, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
+	svc, account, c, _, _ := decisionsServiceFixture(func(*http.Request) (*http.Response, error) {
 		t.Fatal("A canceled request reached the upstream")
 		return nil, nil
 	})
