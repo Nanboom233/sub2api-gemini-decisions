@@ -315,14 +315,24 @@ func TestGeminiDecisionsAcceptedResponseNeverReplays(t *testing.T) {
 func TestGeminiDecisionsPriceFallbackAndDynamicOverride(t *testing.T) {
 	billing := NewBillingService(&config.Config{}, nil)
 	require.Nil(t, billing.getFallbackPricing("models/gemini-decision-1"))
-	cost, err := billing.CalculateCost("gemini-decision-1", UsageTokens{InputTokens: 800_000, CacheReadTokens: 200_000, OutputTokens: 500}, 1)
-	require.NoError(t, err)
-	require.InDelta(t, 0.10, cost.ActualCost, 1e-12)
-	pricing := newStubPricingServiceFromJSON(t, `{"gemini-decision-1":{"input_cost_per_token":0.000002,"output_cost_per_token":0}}`)
+	require.Nil(t, billing.getFallbackPricing("models/gemini-decision-2"))
+	require.Nil(t, billing.getFallbackPricing("gemini-decision-3"))
+	for _, model := range []string{"gemini-decision-1", "gemini-decision-2"} {
+		cost, err := billing.CalculateCost(model, UsageTokens{InputTokens: 800_000, CacheReadTokens: 200_000, OutputTokens: 500}, 1)
+		require.NoError(t, err)
+		require.InDelta(t, 0.10, cost.ActualCost, 1e-12)
+		outputOnly, err := billing.CalculateCost(model, UsageTokens{OutputTokens: 1_000_000}, 1)
+		require.NoError(t, err)
+		require.Zero(t, outputOnly.ActualCost)
+	}
+	pricing := newStubPricingServiceFromJSON(t, `{"gemini-decision-1":{"input_cost_per_token":0.000002,"output_cost_per_token":0},"gemini-decision-2":{"input_cost_per_token":0.000005,"output_cost_per_token":0}}`)
 	billing = NewBillingService(&config.Config{}, pricing)
-	cost, err = billing.CalculateCost("gemini-decision-1", UsageTokens{InputTokens: 1_000_000}, 1)
+	cost, err := billing.CalculateCost("gemini-decision-1", UsageTokens{InputTokens: 1_000_000}, 1)
 	require.NoError(t, err)
 	require.InDelta(t, 2.0, cost.ActualCost, 1e-12)
+	cost, err = billing.CalculateCost("gemini-decision-2", UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 5.0, cost.ActualCost, 1e-12)
 	channelRepo := &mockChannelRepository{
 		listAllFn: func(context.Context) ([]Channel, error) {
 			return []Channel{{ID: 1, Status: StatusActive, GroupIDs: []int64{100}, ModelPricing: []ChannelModelPricing{{

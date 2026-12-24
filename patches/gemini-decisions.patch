@@ -25,7 +25,7 @@ index 0bf5209..8129967 100644
  		}
 diff --git a/backend/internal/handler/gemini_decisions_handler.go b/backend/internal/handler/gemini_decisions_handler.go
 new file mode 100644
-index 0000000..a1039b9
+index 0000000..60b28b5
 --- /dev/null
 +++ b/backend/internal/handler/gemini_decisions_handler.go
 @@ -0,0 +1,442 @@
@@ -149,8 +149,7 @@ index 0000000..a1039b9
 +		h.errorResponse(c, http.StatusNotFound, "not_found_error", "System One is only available for TypeSafe and compatible Composite groups")
 +		return
 +	}
-+	resolvedModel, _ := service.ResolvedUpstreamModelFromContext(c.Request.Context())
-+	clientModel, baseModel, wireBody, questionTypes, err := geminidecisions.TranslateSystemOneRequest(body, resolvedModel)
++	clientModel, baseModel, wireBody, questionTypes, err := geminidecisions.TranslateSystemOneRequest(body)
 +	if err != nil {
 +		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 +		return
@@ -171,9 +170,10 @@ index 0000000..a1039b9
 +
 +// serveDecisions schedules one Decisions account, forwards the request, and
 +// records usage. Both entry protocols share it. systemOne selects the native
-+// System One error envelope and the response projection. Billing and the
-+// inflight estimate use the effective model. Account selection uses the public
-+// ownership key of an account-owned Composite route.
++// System One error envelope and the response projection. Billing uses
++// effectiveModel, and the inflight estimate passes pre-channel req.baseModel so
++// upstream inflight estimation applies channel mapping internally. Account
++// selection uses the public ownership key of an account-owned Composite route.
 +func (h *GatewayHandler) serveDecisions(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware.AuthSubject, req decisionsRequest) {
 +	pricingCtx, pricingAt := service.WithGatewayTokenRequestPricing(c.Request.Context())
 +	c.Request = c.Request.WithContext(pricingCtx)
@@ -258,7 +258,7 @@ index 0000000..a1039b9
 +				return
 +			}
 +			if len(fs.FailedAccountIDs) == 0 {
-+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, effectiveModel, req.clientModel, service.PlatformGemini)
++				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, effectiveModel, requestedBillingModel, service.PlatformGemini)
 +				cls = classifySelectionFailureError(err, cls)
 +				if !cls.ModelNotFound {
 +					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -473,10 +473,10 @@ index 0000000..a1039b9
 +}
 diff --git a/backend/internal/pkg/geminidecisions/decisions.go b/backend/internal/pkg/geminidecisions/decisions.go
 new file mode 100644
-index 0000000..fc8fff6
+index 0000000..e8d6684
 --- /dev/null
 +++ b/backend/internal/pkg/geminidecisions/decisions.go
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,452 @@
 +// Package geminidecisions reads gateway metadata from native Decisions payloads
 +// and translates the System One bridge protocol.
 +package geminidecisions
@@ -606,13 +606,13 @@ index 0000000..fc8fff6
 +}
 +
 +// TranslateSystemOneRequest admits one System One request for Gemini Decisions and
-+// returns the Decisions wire body. clientModel is the bare public model that the
-+// client asked for. baseModel is the concrete model before channel and account
-+// mapping. It is resolvedModel when a Composite route supplies one, else
-+// GeminiDecisionsModel. questionTypes maps every requested question ID to its type.
-+// The function checks only what the translation must represent. Google owns the
-+// question, choice, and score counts, the question ID syntax, and value ranges.
-+func TranslateSystemOneRequest(body []byte, resolvedModel string) (clientModel, baseModel string, wireBody []byte, questionTypes map[string]string, err error) {
++// returns the Decisions wire body. clientModel is the bare model from the request
++// body. baseModel is the concrete model before channel and account mapping:
++// GeminiDecisionsModel for a jev-* alias, or clientModel otherwise. questionTypes
++// maps every requested question ID to its type. The function checks only what
++// the translation must represent. Google owns the question, choice, and score
++// counts, the question ID syntax, and value ranges.
++func TranslateSystemOneRequest(body []byte) (clientModel, baseModel string, wireBody []byte, questionTypes map[string]string, err error) {
 +	var root map[string]json.RawMessage
 +	if err := json.Unmarshal(body, &root); err != nil || root == nil {
 +		return "", "", nil, nil, errors.New("request body must be a JSON object")
@@ -622,8 +622,7 @@ index 0000000..fc8fff6
 +			return "", "", nil, nil, fmt.Errorf("unknown System One field %q", field)
 +		}
 +	}
-+	resolvedModel = strings.TrimPrefix(strings.TrimSpace(resolvedModel), "models/")
-+	clientModel, baseModel, err = systemOneBaseModel(root["model"], resolvedModel)
++	clientModel, baseModel, err = systemOneBaseModel(root["model"])
 +	if err != nil {
 +		return "", "", nil, nil, err
 +	}
@@ -649,32 +648,28 @@ index 0000000..fc8fff6
 +	return clientModel, baseModel, wireBody, questionTypes, nil
 +}
 +
-+// systemOneBaseModel admits the model and returns the bare public model with the
-+// concrete base model. Padded and blank models are not admitted.
-+func systemOneBaseModel(raw json.RawMessage, resolvedModel string) (clientModel, baseModel string, err error) {
++// systemOneBaseModel admits the model and returns the bare body model with the
++// concrete base model. It rejects blank, padded, double-prefixed, bare jev-, and
++// models/jev-* models.
++func systemOneBaseModel(raw json.RawMessage) (clientModel, baseModel string, err error) {
 +	var bodyModel string
 +	if len(raw) == 0 || json.Unmarshal(raw, &bodyModel) != nil || strings.TrimSpace(bodyModel) == "" {
 +		return "", "", errors.New("model must be a non-empty string")
 +	}
++	if strings.TrimSpace(bodyModel) != bodyModel {
++		return "", "", errors.New("model must not have leading or trailing whitespace")
++	}
 +	clientModel = strings.TrimPrefix(bodyModel, "models/")
-+	known := IsJevModel(bodyModel) || bodyModel == GeminiDecisionsModel ||
-+		bodyModel == "models/"+GeminiDecisionsModel
-+	if !known && (resolvedModel == "" || clientModel != resolvedModel || IsJevModel(resolvedModel) || strings.EqualFold(resolvedModel, "jev-")) {
-+		return "", "", systemOneModelError(resolvedModel)
++	if clientModel == "" || strings.TrimSpace(clientModel) != clientModel || strings.HasPrefix(clientModel, "models/") {
++		return "", "", errors.New("model must be a valid bare or models/-prefixed name")
 +	}
-+	baseModel = GeminiDecisionsModel
-+	if resolvedModel != "" && !IsJevModel(resolvedModel) {
-+		baseModel = resolvedModel
++	if strings.EqualFold(clientModel, "jev-") || (bodyModel != clientModel && IsJevModel(clientModel)) {
++		return "", "", errors.New("jev-* aliases must be bare and have a non-empty suffix")
 +	}
-+	return clientModel, baseModel, nil
-+}
-+
-+// systemOneModelError names the accepted models and a distinct Composite target.
-+func systemOneModelError(resolvedModel string) error {
-+	if resolvedModel != "" && !IsJevModel(resolvedModel) && resolvedModel != GeminiDecisionsModel {
-+		return fmt.Errorf("model must be jev-*, %s, or %s", GeminiDecisionsModel, resolvedModel)
++	if IsJevModel(bodyModel) {
++		return clientModel, GeminiDecisionsModel, nil
 +	}
-+	return fmt.Errorf("model must be jev-* or %s", GeminiDecisionsModel)
++	return clientModel, clientModel, nil
 +}
 +
 +// checkSystemOneStream drops an absent, null, or false stream flag.
@@ -1057,34 +1052,37 @@ index bdd8689..52292ff 100644
  		"/tts":                      {"grok_audio.go"},
  		"/web_search":               {"gateway_web_search.go"},
 diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
-index 94a5250..049f3f9 100644
+index 3ce92d2..125c9ba 100644
 --- a/backend/internal/service/billing_service.go
 +++ b/backend/internal/service/billing_service.go
-@@ -806,6 +806,12 @@ func (s *BillingService) initFallbackPricing() {
+@@ -811,6 +811,15 @@ func (s *BillingService) initFallbackPricing() {
  		s.fallbackPrices[model] = jevPricing
  	}
  
 +	// Gemini Decisions bills input tokens only: $0.10 per million tokens.
-+	s.fallbackPrices["gemini-decision-1"] = &ModelPricing{
++	geminiDecisionsPricing := &ModelPricing{
 +		InputPricePerToken:     0.10 / 1_000_000,
 +		CacheReadPricePerToken: 0.10 / 1_000_000,
++	}
++	for _, model := range []string{"gemini-decision-1", "gemini-decision-2"} {
++		s.fallbackPrices[model] = geminiDecisionsPricing
 +	}
 +
  	// ---- 智谱 GLM（Z.AI）----
  	// Source: https://docs.z.ai/guides/overview/pricing (USD per 1M tokens)
  	// 注意：CacheReadPricePerToken 即"缓存命中"价格，CacheCreationPricePerToken 留空（智谱未公开写入价，按 0 处理）。
-@@ -1255,6 +1261,9 @@ func (s *BillingService) initFallbackPricing() {
+@@ -1315,6 +1324,9 @@ func (s *BillingService) initFallbackPricing() {
  // getFallbackPricing 根据模型系列获取回退价格
  func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
  	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
-+	if modelLower == "gemini-decision-1" {
-+		return s.fallbackPrices["gemini-decision-1"]
++	if modelLower == "gemini-decision-1" || modelLower == "gemini-decision-2" {
++		return s.fallbackPrices[modelLower]
 +	}
  	if isGPTImage26Model(modelLower) {
  		p := openAIGPTImage25FallbackPricing
  		return &ModelPricing{
 diff --git a/backend/internal/service/content_moderation_input.go b/backend/internal/service/content_moderation_input.go
-index acee42f..85858dc 100644
+index 9ab2c33..872f660 100644
 --- a/backend/internal/service/content_moderation_input.go
 +++ b/backend/internal/service/content_moderation_input.go
 @@ -2,10 +2,13 @@ package service
@@ -1117,10 +1115,10 @@ index acee42f..85858dc 100644
  		collector.collectLastAnthropicUserMessage(gjson.GetBytes(body, "messages"), &parts, imagesPtr)
  	case ContentModerationProtocolOpenAIChat:
 diff --git a/backend/internal/service/gateway_forward.go b/backend/internal/service/gateway_forward.go
-index c1b5e2b..0f2c0c7 100644
+index a9a2272..f862da0 100644
 --- a/backend/internal/service/gateway_forward.go
 +++ b/backend/internal/service/gateway_forward.go
-@@ -1006,6 +1006,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
+@@ -1030,6 +1030,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
  	}
  	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
  	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
@@ -1131,7 +1129,7 @@ index c1b5e2b..0f2c0c7 100644
  	if billingModel == "" {
  		return false
  	}
-@@ -1044,6 +1048,9 @@ func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context,
+@@ -1068,6 +1072,9 @@ func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context,
  		}
  	}
  	upstreamModel := resolveAccountUpstreamModel(account, requestedModel)

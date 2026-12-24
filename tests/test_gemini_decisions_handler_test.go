@@ -482,6 +482,51 @@ func TestGeminiDecisionsSystemOneBridgeEndToEnd(t *testing.T) {
 	require.Equal(t, "/v1beta/decisions", *log.UpstreamEndpoint)
 }
 
+func TestGeminiDecisionsHandlerFallbackBillingGeminiDecision2(t *testing.T) {
+	env, upstream := newDecisionsHandlerFixture(t, 900)
+	var sentBody []byte
+	upstream.inspect = func(r *http.Request) {
+		require.Equal(t, "/v1beta/decisions", r.URL.Path)
+		sentBody, _ = io.ReadAll(r.Body)
+	}
+	rec := serveDecisionsHandlerHTTP(env, `{"model":"gemini-decision-2","input":"sample","questions":{}}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "gemini-decision-2", decisionsJSONModel(t, sentBody))
+	require.InDelta(t, 0.10, env.waitForUsage(t, 1)[0], 1e-12)
+	log := env.usage.first()
+	require.Equal(t, "gemini-decision-2", log.Model)
+	require.Equal(t, "gemini-decision-2", log.RequestedModel)
+	require.NotNil(t, log.UpstreamModel)
+	require.Equal(t, "gemini-decision-2", *log.UpstreamModel)
+}
+
+func TestGeminiDecisionsSystemOneBridgeForwardsGeminiDecision2(t *testing.T) {
+	wantWire := strings.Replace(systemOneDecisionsWire, `"model":"gemini-decision-1"`, `"model":"gemini-decision-2"`, 1)
+	wantProjected := strings.Replace(systemOneDecisionsProjected, `"model":"gemini-decision-1"`, `"model":"gemini-decision-2"`, 1)
+	for _, rawModel := range []string{"gemini-decision-2", "models/gemini-decision-2"} {
+		t.Run(rawModel, func(t *testing.T) {
+			env, upstream := newDecisionsHandlerFixture(t, 900)
+			var sentBody []byte
+			upstream.inspect = func(r *http.Request) {
+				require.Equal(t, "/v1beta/decisions", r.URL.Path)
+				sentBody, _ = io.ReadAll(r.Body)
+			}
+			upstream.respond = decisionsSystemOneResponse
+			body := strings.Replace(validSystemOneDecisionsBody, `"model":"jev-latest"`, `"model":"`+rawModel+`"`, 1)
+			rec, _ := serveSystemOneHandler(env, body, false)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.JSONEq(t, wantWire, string(sentBody))
+			require.JSONEq(t, wantProjected, rec.Body.String())
+			require.InDelta(t, 0.10, env.waitForUsage(t, 1)[0], 1e-12)
+			log := env.usage.first()
+			require.Equal(t, "gemini-decision-2", log.Model)
+			require.Equal(t, "gemini-decision-2", log.RequestedModel)
+			require.NotNil(t, log.UpstreamModel)
+			require.Equal(t, "gemini-decision-2", *log.UpstreamModel)
+		})
+	}
+}
+
 func decisionsWireError(t *testing.T, rec *httptest.ResponseRecorder, kind string) string {
 	t.Helper()
 	var wire struct {
@@ -1117,6 +1162,25 @@ func TestGeminiDecisionsSystemOneBridgeKeepsUnchangedKeyPaths(t *testing.T) {
 			require.Equal(t, "jev-latest", env.usage.first().RequestedModel)
 		})
 	}
+}
+
+func TestGeminiDecisionsSystemOneBridgeExplicitCompositeModelNotFoundUsesPublicModel(t *testing.T) {
+	routes := []service.CompositeModelRoute{{
+		ID: 1, PublicModel: "public-decision", MatchType: service.CompositeRouteMatchExact,
+		TargetPlatform: service.PlatformGemini, UpstreamModel: "gemini-decision-2",
+		Endpoint: service.CompositeRouteEndpointAny, Enabled: true,
+	}}
+	env, upstream, resolver := decisionsOwnedFixture(t, false, map[string]any{"gemini-decision-1": "gemini-decision-1"}, nil, routes)
+	// The Composite middleware rewrites the body model to the upstream model.
+	body := strings.Replace(validSystemOneDecisionsBody, `"model":"jev-latest"`, `"model":"gemini-decision-2"`, 1)
+	rec, decision := serveOwnedSystemOne(t, env, resolver, "public-decision", body)
+	require.Equal(t, service.CompositeRouteSourceExplicit, decision.Source)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	msg := decisionsWireError(t, rec, "model_not_found")
+	require.Contains(t, msg, "public-decision")
+	require.NotContains(t, msg, "gemini-decision-2")
+	require.Empty(t, upstream.calls)
+	require.Empty(t, env.usage.totals())
 }
 
 func TestGeminiDecisionsSystemOneBridgeRestrictsTheBareRequestedModel(t *testing.T) {
